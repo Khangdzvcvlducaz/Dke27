@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { toast } from 'sonner'
 import { useCafeStore } from '@/store/cafe-store'
@@ -12,26 +12,51 @@ import { QrPaymentSheet } from '@/components/qr-payment-sheet'
 import { Printer, Banknote, Landmark, Volume2 } from 'lucide-react'
 import type { OrderDTO } from './kitchen-view'
 
+function sortFifo(list: OrderDTO[]): OrderDTO[] {
+  return [...list].sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
+}
+
 export function PayView() {
   const user = useCafeStore((s) => s.user)
   const [orders, setOrders] = useState<OrderDTO[]>([])
   const [loading, setLoading] = useState(true)
   const [qrOpen, setQrOpen] = useState(false)
   const [qrOrder, setQrOrder] = useState<OrderDTO | null>(null)
+  const [busyIds, setBusyIds] = useState<Set<string>>(new Set())
+  const pollInFlightRef = useRef(false)
+
+  const load = useCallback(async (showSpinner = true) => {
+    if (!showSpinner && pollInFlightRef.current) return
+    pollInFlightRef.current = true
+    if (showSpinner) setLoading(true)
+    try {
+      const r = await fetch('/api/orders?status=done&sort=asc')
+      const d = await r.json()
+      if (!r.ok) return
+      const next: OrderDTO[] = sortFifo(d.orders || [])
+      setOrders((prev) => {
+        const sameSet = prev.length === next.length && prev.every((o, i) => o.id === next[i]?.id)
+        return sameSet ? prev : next
+      })
+    } catch {
+      // Network error — retry on next tick.
+    } finally {
+      pollInFlightRef.current = false
+      if (showSpinner) setLoading(false)
+    }
+  }, [])
 
   useEffect(() => {
-    void load()
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void load(true)
     const socket = getSocket('cafe')
-    // Socket listener — only updates the orders list. The Cha-Ching sound
-    // + toast are handled GLOBALLY by AppShell (so they fire even when the
-    // user is on a different view, like POS or Report).
     const onNew = (o: OrderDTO) => {
       if (o.status !== 'done') return
-      setOrders((list) => [o, ...list.filter((x) => x.id !== o.id)])
+      setOrders((list) => sortFifo([...list.filter((x) => x.id !== o.id), o]))
     }
     const onUpdate = (o: OrderDTO) => {
       if (o.status === 'done') {
-        setOrders((list) => [o, ...list.filter((x) => x.id !== o.id)])
+        setOrders((list) => sortFifo([...list.filter((x) => x.id !== o.id), o]))
       } else if (o.status === 'paid' || o.status === 'canceled') {
         setOrders((list) => list.filter((x) => x.id !== o.id))
       }
@@ -39,13 +64,13 @@ export function PayView() {
     const onDelete = ({ id }: { id: string }) => {
       setOrders((list) => list.filter((x) => x.id !== id))
     }
+    const onConnect = () => {
+      socket.emit('join', 'cafe')
+      void load(false)
+    }
     socket.on('order:new', onNew)
     socket.on('order:update', onUpdate)
     socket.on('order:delete', onDelete)
-    const onConnect = () => {
-      socket.emit('join', 'cafe')
-      void load()
-    }
     socket.on('connect', onConnect)
     return () => {
       socket.off('order:new', onNew)
@@ -53,54 +78,31 @@ export function PayView() {
       socket.off('order:delete', onDelete)
       socket.off('connect', onConnect)
     }
-  }, [user])
+  }, [user, load])
 
-  // POLLING FALLBACK: refetch done orders every 10 seconds to keep the list
-  // in sync if socket events are missed. Does NOT play sound — AppShell
-  // handles Cha-Ching globally (so user hears it from any view, not just
-  // when on Pay view).
+  // Fast 3s polling fallback with in-flight guard.
   useEffect(() => {
     if (!user) return
-    let active = true
-    const poll = async () => {
-      if (!active) return
-      try {
-        const r = await fetch('/api/orders?status=done')
-        const d = await r.json()
-        if (!active) return
-        const newOrders: OrderDTO[] = d.orders || []
-        setOrders((prev) => {
-          const sameSet = prev.length === newOrders.length && prev.every((o, i) => o.id === newOrders[i]?.id)
-          return sameSet ? prev : newOrders
-        })
-      } catch (e) {
-        // Network error — retry next tick.
-      }
-    }
-    const interval = setInterval(poll, 10000)
+    const interval = setInterval(() => {
+      void load(false)
+    }, 3000)
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') void poll()
+      if (document.visibilityState === 'visible') void load(false)
     }
     document.addEventListener('visibilitychange', onVisibility)
     return () => {
-      active = false
       clearInterval(interval)
       document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [user])
-
-  async function load() {
-    setLoading(true)
-    try {
-      const r = await fetch('/api/orders?status=done')
-      const d = await r.json()
-      setOrders(d.orders || [])
-    } finally {
-      setLoading(false)
-    }
-  }
+  }, [user, load])
 
   async function pay(method: 'cash' | 'transfer', id: string) {
+    if (busyIds.has(id)) return
+    setBusyIds((prev) => {
+      const next = new Set(prev)
+      next.add(id)
+      return next
+    })
     try {
       const r = await fetch('/api/orders', {
         method: 'POST',
@@ -116,6 +118,12 @@ export function PayView() {
       toast.success(`💰 ${user?.name} đã thu ${fmtVND(d.order.total)} (${method === 'cash' ? 'tiền mặt' : 'chuyển khoản'})`)
     } catch (e) {
       toast.error((e as Error).message)
+    } finally {
+      setBusyIds((prev) => {
+        const next = new Set(prev)
+        next.delete(id)
+        return next
+      })
     }
   }
 
@@ -230,10 +238,10 @@ export function PayView() {
                   <Button size="sm" variant="outline" onClick={() => printReceipt(o)} className="border-border">
                     <Printer className="size-3.5 mr-1" /> In bill
                   </Button>
-                  <Button size="sm" className="bg-emerald-600 hover:bg-emerald-700 btn-push flex-1" onClick={() => pay('cash', o.id)}>
+                  <Button size="sm" disabled={busyIds.has(o.id)} className="bg-emerald-600 hover:bg-emerald-700 btn-push flex-1" onClick={() => pay('cash', o.id)}>
                     <Banknote className="size-3.5 mr-1" /> Tiền mặt
                   </Button>
-                  <Button size="sm" className="btn-push flex-1" onClick={() => openQrSheet(o)}>
+                  <Button size="sm" disabled={busyIds.has(o.id)} className="btn-push flex-1" onClick={() => openQrSheet(o)}>
                     <Landmark className="size-3.5 mr-1" /> Chuyển khoản
                   </Button>
                 </div>

@@ -13,19 +13,24 @@ function todayStr(d = new Date()) {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
 }
 
-// GET — danh sách đơn (filter theo status, day)
+// GET — danh sách đơn (filter theo status comma-separated, day, sort=asc|desc)
 export async function GET(req: NextRequest) {
   try {
     const url = new URL(req.url)
     const status = url.searchParams.get('status')
     const day = url.searchParams.get('day')
-    const where: { status?: string; day?: string } = {}
-    if (status) where.status = status
+    const sort = url.searchParams.get('sort')
+    const where: { status?: string | { in: string[] }; day?: string } = {}
+    if (status) {
+      const statuses = status.split(',').map((s) => s.trim()).filter(Boolean)
+      if (statuses.length > 1) where.status = { in: statuses }
+      else if (statuses.length === 1) where.status = statuses[0]
+    }
     if (day) where.day = day
     const orders = await db.order.findMany({
       where,
       include: { items: true },
-      orderBy: { createdAt: 'desc' },
+      orderBy: { createdAt: sort === 'asc' ? 'asc' : 'desc' },
       take: 500,
     })
     return NextResponse.json({ orders })
@@ -71,7 +76,8 @@ export async function POST(req: NextRequest) {
           customer: customer || 'Khách lẻ',
           tableCode: tableCode || null,
           type: type || 'stay',
-          status: 'new',
+          status: 'notified',
+          notifiedAt: new Date(),
           total,
           discount,
           discountCode: usedCode,
@@ -97,36 +103,10 @@ export async function POST(req: NextRequest) {
         await db.table.updateMany({ where: { code: tableCode }, data: { status: 'occupied' } })
       }
 
-      // Mark the order as "notified" (delivery sent) — distinct from "accepted for preparation".
-      // Send Web Push to eligible on-shift drink-prep staff. Best-effort: failures
-      // are logged but never block the order creation. The order is visible and
-      // actionable in the dashboard regardless of push delivery.
-      try {
-        await sendNewOrderPush({
-          id: order.id,
-          code: order.code,
-          customer: order.customer,
-          tableCode: order.tableCode,
-          type: order.type,
-          items: order.items.map((i: any) => ({ icon: i.icon, name: i.name, qty: i.qty, notes: i.notes })),
-        })
-        await db.order.update({ where: { id: order.id }, data: { notifiedAt: new Date(), status: 'notified' } })
-        order.status = 'notified'
-        order.notifiedAt = new Date()
-      } catch (e) {
-        // Push failed — order remains in 'new' status, still visible in dashboard.
-        console.error('[orders] push send failed:', (e as Error).message)
-      }
-
-      // SERVER-SIDE BROADCAST (not client-side): ensures the kitchen view
-      // receives the new-order event regardless of whether the cashier's
-      // browser tab is active, suspended, or the client-side broadcast fails.
-      // This is the authoritative source of truth — the client-side broadcast
-      // in cart-sheet.tsx is a backup for the optimistic-UI case.
+      // SERVER-SIDE BROADCAST immediately so kitchen/pay views update right away.
       try {
         broadcastOrderNew('cafe', {
           ...order,
-          // Make sure items are included so kitchen view can render immediately.
           items: order.items.map((i: any) => ({
             id: i.id,
             icon: i.icon,
@@ -137,25 +117,40 @@ export async function POST(req: NextRequest) {
           })),
         })
       } catch (e) {
-        // Socket broadcast failed — clients will catch up on next poll.
         console.warn('[orders] server-side broadcast failed:', (e as Error).message)
       }
+
+      // Fire Web Push non-blocking in background (parallel across all devices)
+      // so POS returns in <200ms instead of stalling on push gateway latency.
+      void sendNewOrderPush({
+        id: order.id,
+        code: order.code,
+        customer: order.customer,
+        tableCode: order.tableCode,
+        type: order.type,
+        items: order.items.map((i: any) => ({ icon: i.icon, name: i.name, qty: i.qty, notes: i.notes })),
+      }).catch((e) => {
+        console.error('[orders] push send failed:', (e as Error).message)
+      })
 
       return NextResponse.json({ ok: true, order })
     }
 
     if (action === 'update') {
-      const { id, status, payMethod, by } = body
+      const { id, status, payMethod, by, staffId } = body
       const order = await db.order.findUnique({ where: { id }, include: { items: true } })
       if (!order) return NextResponse.json({ error: 'Không thấy đơn' }, { status: 404 })
 
-      const data: { status: string; payMethod?: string | null; paidAt?: Date; paidBy?: string | null } = {
+      const data: { status: string; payMethod?: string | null; paidAt?: Date; paidBy?: string | null; assignedTo?: string | null } = {
         status: status || order.status,
       }
       if (status === 'paid') {
         data.payMethod = payMethod || 'cash'
         data.paidAt = new Date()
         data.paidBy = by || null
+      }
+      if (status === 'done' && !order.assignedTo && by) {
+        data.assignedTo = by
       }
       const updated = await db.order.update({ where: { id }, data, include: { items: true } })
 
@@ -174,25 +169,23 @@ export async function POST(req: NextRequest) {
       }
 
       // SERVER-SIDE BROADCAST for order updates (status change to making/done/paid/canceled).
-      // This is the AUTHORITATIVE source of truth — even if the client-side
-      // broadcast (e.g., from kitchen view's broadcastOrderUpdate) fails or
-      // is delayed, the server-side broadcast ensures all other tabs receive
-      // the update immediately. Critical for Cha-Ching sound on Pay view
-      // when kitchen marks orders done — must fire for EACH order, not just
-      // the first one.
       try {
         broadcastOrderUpdate('cafe', updated)
       } catch (e) {
         console.warn('[orders] update broadcast failed:', (e as Error).message)
       }
 
-      // If the order just became 'done' (kitchen finished preparing), send
-      // a Web Push to eligible pay staff so they're alerted EVEN IF THEIR
-      // APP TAB IS CLOSED. This is the ONLY way to notify when the app is
-      // fully closed — socket events and polling only work when the tab
-      // is open. The push payload includes soundType='cha-ching' so the
-      // SW knows to play the Cha-Ching sound (not Ho Ho Ho).
+      // If the order just became 'done', log events and fire Web Push non-blocking.
       if (status === 'done' && order.status !== 'done') {
+        if (!order.assignedTo && by) {
+          try {
+            await db.notificationLog.create({
+              data: { orderId: id, staffId: staffId || null, staffName: by, event: 'accepted', reason: 'quick-finish' },
+            })
+          } catch (e) {
+            console.warn('[orders] quick-finish accepted log failed:', (e as Error).message)
+          }
+        }
         try {
           await db.notificationLog.create({
             data: { orderId: id, staffName: updated.assignedTo || null, event: 'done' },
@@ -200,18 +193,16 @@ export async function POST(req: NextRequest) {
         } catch (e) {
           console.warn('[orders] done log failed:', (e as Error).message)
         }
-        try {
-          await sendDoneOrderPush({
-            id: updated.id,
-            code: updated.code,
-            customer: updated.customer,
-            tableCode: updated.tableCode,
-            type: updated.type,
-            items: updated.items.map((i: any) => ({ icon: i.icon, name: i.name, qty: i.qty, notes: i.notes })),
-          })
-        } catch (e) {
+        void sendDoneOrderPush({
+          id: updated.id,
+          code: updated.code,
+          customer: updated.customer,
+          tableCode: updated.tableCode,
+          type: updated.type,
+          items: updated.items.map((i: any) => ({ icon: i.icon, name: i.name, qty: i.qty, notes: i.notes })),
+        }).catch((e) => {
           console.warn('[orders] done push failed:', (e as Error).message)
-        }
+        })
       }
 
       return NextResponse.json({ ok: true, order: updated })

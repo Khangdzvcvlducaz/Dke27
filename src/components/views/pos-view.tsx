@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState, useRef } from 'react'
+import { useEffect, useState } from 'react'
 import { motion } from 'framer-motion'
 import { toast } from 'sonner'
 import { useCafeStore, cartCount } from '@/store/cafe-store'
@@ -8,9 +8,8 @@ import { fmtVND } from '@/lib/format'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
-import { Skeleton } from '@/components/ui/skeleton'
 import { Card, CardContent } from '@/components/ui/card'
-import { Search, Mic, ShoppingCart } from 'lucide-react'
+import { Search, ShoppingCart, Home, ShoppingBag, Minus, Table2 } from 'lucide-react'
 import { VoiceInputButton } from '@/components/voice-input-button'
 import { getSocket } from '@/lib/socket-client'
 
@@ -24,12 +23,24 @@ export interface MenuItemDTO {
   sortOrder: number
 }
 
+interface TableDTO {
+  id: string
+  code: string
+  status: string
+}
+
 export function PosView() {
   const addToCart = useCafeStore((s) => s.addToCart)
+  const decrementMenuItem = useCafeStore((s) => s.decrementMenuItem)
   const setCartSheetOpen = useCafeStore((s) => s.setCartSheetOpen)
   const cart = useCafeStore((s) => s.cart)
+  const cartType = useCafeStore((s) => s.cartType)
+  const setCartType = useCafeStore((s) => s.setCartType)
+  const cartTableCode = useCafeStore((s) => s.cartTableCode)
+  const setCartTable = useCafeStore((s) => s.setCartTable)
 
   const [items, setItems] = useState<MenuItemDTO[]>([])
+  const [tables, setTables] = useState<TableDTO[]>([])
   const [loading, setLoading] = useState(true)
   const [query, setQuery] = useState('')
 
@@ -46,16 +57,32 @@ export function PosView() {
     }
   }
 
+  async function loadTables() {
+    try {
+      const r = await fetch('/api/tables')
+      const d = await r.json()
+      setTables(d.tables || [])
+    } catch {}
+  }
+
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void load()
+    void loadTables()
     const socket = getSocket('cafe')
     const onMenuUpdate = () => {
       void load()
     }
+    const onOrderChange = () => {
+      void loadTables()
+    }
     socket.on('menu:update', onMenuUpdate)
+    socket.on('order:new', onOrderChange)
+    socket.on('order:update', onOrderChange)
     return () => {
       socket.off('menu:update', onMenuUpdate)
+      socket.off('order:new', onOrderChange)
+      socket.off('order:update', onOrderChange)
     }
   }, [])
 
@@ -116,6 +143,68 @@ export function PosView() {
         <VoiceInputButton onTranscript={onVoiceTranscript} />
       </div>
 
+      {/* Quick order type & table selector — occupied tables remain selectable for add-on orders */}
+      <div className="space-y-2">
+        <div className="flex items-center gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant={cartType === 'stay' ? 'default' : 'outline'}
+            onClick={() => setCartType('stay')}
+            className="h-8 gap-1.5"
+          >
+            <Home className="size-3.5" /> Tại chỗ
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={cartType === 'take' ? 'default' : 'outline'}
+            onClick={() => {
+              setCartType('take')
+              setCartTable(null)
+            }}
+            className="h-8 gap-1.5"
+          >
+            <ShoppingBag className="size-3.5" /> Mang đi
+          </Button>
+        </div>
+        {cartType === 'stay' && tables.length > 0 && (
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scroll-coffee">
+            <button
+              type="button"
+              onClick={() => setCartTable(null)}
+              className={`shrink-0 px-2.5 py-1 rounded-full text-xs border font-medium flex items-center gap-1 ${
+                !cartTableCode ? 'bg-primary text-primary-foreground border-primary' : 'border-border bg-card text-muted-foreground'
+              }`}
+            >
+              <Table2 className="size-3" /> Không bàn
+            </button>
+            {tables.map((t) => {
+              const selected = cartTableCode === t.code
+              const occupied = t.status === 'occupied'
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setCartTable(selected ? null : t.code)}
+                  className={`shrink-0 px-2.5 py-1 rounded-full text-xs border font-medium flex items-center gap-1.5 ${
+                    selected
+                      ? 'bg-primary text-primary-foreground border-primary'
+                      : occupied
+                      ? 'border-amber-400 bg-amber-50/70 dark:bg-amber-950/30 text-foreground'
+                      : 'border-border bg-card text-foreground'
+                  }`}
+                  title={occupied ? `${t.code} đang có khách — bấm để gọi thêm món` : t.code}
+                >
+                  {occupied && <span className={`size-2 rounded-full ${selected ? 'bg-amber-300' : 'bg-amber-500'}`} />}
+                  {t.code}
+                </button>
+              )
+            })}
+          </div>
+        )}
+      </div>
+
       {loading ? (
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
           {Array.from({ length: 8 }).map((_, i) => (
@@ -128,30 +217,65 @@ export function PosView() {
         </CardContent></Card>
       ) : (
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
-          {filtered.map((m, i) => (
-            <motion.button
-              key={m.id}
-              initial={{ opacity: 0, y: 20 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ delay: i * 0.04, type: 'spring', stiffness: 200, damping: 20 }}
-              whileHover={{ y: -6, scale: 1.03 }}
-              whileTap={{ scale: 0.95 }}
-              onClick={() => handleAdd(m)}
-              disabled={!m.available}
-              className={`group relative bg-card border border-border rounded-2xl p-3 flex flex-col items-center gap-1.5 min-h-[140px] justify-center text-center overflow-hidden ${!m.available ? 'opacity-50' : ''}`}
-            >
-              {m.imageUrl ? (
-                <img src={m.imageUrl} alt={m.name} className="absolute inset-0 w-full h-full object-cover rounded-2xl opacity-25 group-hover:opacity-40 group-hover:scale-110 transition-all duration-300" />
-              ) : null}
-              <div className="absolute inset-0 bg-gradient-to-t from-primary/5 to-transparent opacity-0 group-hover:opacity-100 transition-opacity"></div>
-              <span className="text-3xl relative z-10 group-hover:scale-110 transition-transform">{m.icon}</span>
-              <span className="text-sm font-semibold leading-tight relative z-10">{m.name}</span>
-              <span className="text-primary font-bold text-sm tracking-wide relative z-10 gradient-text" style={{ fontFamily: 'var(--font-oswald)' }}>
-                {fmtVND(m.price)}
-              </span>
-              {!m.available && <Badge variant="destructive" className="absolute top-2 right-2 z-20 text-[10px] stamp">Hết</Badge>}
-            </motion.button>
-          ))}
+          {filtered.map((m, i) => {
+            const qtyInCart = cart.filter((c) => c.menuId === m.id).reduce((s, c) => s + c.qty, 0)
+            return (
+              <motion.div
+                key={m.id}
+                role="button"
+                tabIndex={m.available ? 0 : -1}
+                aria-disabled={!m.available}
+                initial={{ opacity: 0, y: 20 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ delay: i * 0.03, type: 'spring', stiffness: 200, damping: 20 }}
+                whileHover={m.available ? { y: -4, scale: 1.02 } : undefined}
+                whileTap={m.available ? { scale: 0.96 } : undefined}
+                onClick={() => handleAdd(m)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    handleAdd(m)
+                  }
+                }}
+                className={`group relative bg-card border rounded-2xl p-3 flex flex-col items-center gap-1.5 min-h-[140px] justify-center text-center overflow-hidden select-none ${
+                  !m.available
+                    ? 'opacity-50 border-border cursor-not-allowed'
+                    : qtyInCart > 0
+                    ? 'border-primary ring-1 ring-primary/30 cursor-pointer'
+                    : 'border-border cursor-pointer'
+                }`}
+              >
+                {m.imageUrl ? (
+                  <img src={m.imageUrl} alt={m.name} className="absolute inset-0 w-full h-full object-cover rounded-2xl opacity-25 group-hover:opacity-40 group-hover:scale-110 transition-all duration-300" />
+                ) : null}
+                <div className="absolute inset-0 bg-gradient-to-t from-primary/5 to-transparent opacity-0 group-hover:opacity-100 transition-opacity"></div>
+                {qtyInCart > 0 && (
+                  <span className="absolute top-2 left-2 z-20 bg-primary text-primary-foreground text-xs font-bold px-2 py-0.5 rounded-full shadow-sm">
+                    ×{qtyInCart}
+                  </span>
+                )}
+                {qtyInCart > 0 && m.available && (
+                  <button
+                    type="button"
+                    aria-label={`Giảm 1 ${m.name}`}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      decrementMenuItem(m.id)
+                    }}
+                    className="absolute top-2 right-2 z-20 size-7 rounded-full bg-card border border-primary text-primary flex items-center justify-center shadow-sm hover:bg-primary hover:text-primary-foreground transition-colors"
+                  >
+                    <Minus className="size-3.5" />
+                  </button>
+                )}
+                <span className="text-3xl relative z-10 group-hover:scale-110 transition-transform">{m.icon}</span>
+                <span className="text-sm font-semibold leading-tight relative z-10">{m.name}</span>
+                <span className="text-primary font-bold text-sm tracking-wide relative z-10 gradient-text" style={{ fontFamily: 'var(--font-oswald)' }}>
+                  {fmtVND(m.price)}
+                </span>
+                {!m.available && <Badge variant="destructive" className="absolute top-2 right-2 z-20 text-[10px] stamp">Hết</Badge>}
+              </motion.div>
+            )
+          })}
         </div>
       )}
     </div>

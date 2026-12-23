@@ -275,14 +275,18 @@ export function AppShell() {
   // scenario: when the user closes the tab, socket events are missed.
   // When they reopen the app, the polling catches up and plays Cha-Ching
   // for orders that became 'done' while they were away.
+  const donePollInFlightRef = useRef(false)
+  const badgesInFlightRef = useRef(false)
+
   useEffect(() => {
     if (!user) return
     if (!shouldHearChaChingForDone) return // only poll for pay view users
     let active = true
     const poll = async () => {
-      if (!active) return
+      if (!active || donePollInFlightRef.current) return
+      donePollInFlightRef.current = true
       try {
-        const r = await fetch('/api/orders?status=done')
+        const r = await fetch('/api/orders?status=done&sort=asc')
         const d = await r.json()
         if (!active) return
         const doneOrders: any[] = d.orders || []
@@ -293,10 +297,12 @@ export function AppShell() {
           playChaChing()
           toast.success(`💰 Đơn ${o.code} xong — chờ thu tiền ${fmtVND(o.total)}`)
         }
-      } catch {}
+      } catch {} finally {
+        donePollInFlightRef.current = false
+      }
     }
-    // Poll every 10 seconds.
-    const interval = setInterval(poll, 10000)
+    // Poll every 4 seconds with in-flight guard.
+    const interval = setInterval(poll, 4000)
     // Also poll when the tab becomes visible again (user reopens app).
     const onVisibility = () => {
       if (document.visibilityState === 'visible') void poll()
@@ -358,19 +364,23 @@ export function AppShell() {
   }, [user, setCurrentView])
 
   const refreshBadges = useCallback(async () => {
+    if (badgesInFlightRef.current) return
+    badgesInFlightRef.current = true
     try {
-      // Kitchen badge counts orders awaiting acceptance (new + notified).
-      const r = await fetch('/api/orders?status=new')
+      const r = await fetch('/api/orders?status=new,notified,done')
       const d = await r.json()
-      const newCount: number = d.orders?.length || 0
-      const r2 = await fetch('/api/orders?status=notified')
-      const d2 = await r2.json()
-      const notifiedCount: number = d2.orders?.length || 0
-      setKitchenCount(newCount + notifiedCount)
-      const r3 = await fetch('/api/orders?status=done')
-      const d3 = await r3.json()
-      setPayCount(d3.orders?.length || 0)
-    } catch {}
+      const list: { status: string }[] = d.orders || []
+      let waiting = 0
+      let ready = 0
+      for (const o of list) {
+        if (o.status === 'new' || o.status === 'notified') waiting++
+        else if (o.status === 'done') ready++
+      }
+      setKitchenCount(waiting)
+      setPayCount(ready)
+    } catch {} finally {
+      badgesInFlightRef.current = false
+    }
   }, [])
 
   useEffect(() => {
@@ -395,7 +405,7 @@ export function AppShell() {
     // refresh badges on connect (initial fetch on mount — standard fetch+setState pattern)
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void refreshBadges()
-    const interval = setInterval(() => { void refreshBadges() }, 10000)
+    const interval = setInterval(() => { void refreshBadges() }, 5000)
     // Refresh on socket events
     const refresh = () => { void refreshBadges() }
     socket.on('order:new', refresh)

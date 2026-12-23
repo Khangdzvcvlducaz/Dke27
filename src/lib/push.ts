@@ -108,19 +108,19 @@ export async function sendNewOrderPush(order: OrderForPush): Promise<void> {
     actions: [{ action: 'view', title: '👀 Xem' }],
   })
 
-  // Send to kitchen staff (Ho Ho Ho).
+  // Send to kitchen staff (Ho Ho Ho) and pay staff (Cha-Ching) in parallel.
+  const tasks: Promise<void>[] = []
   for (const staff of kitchenStaff) {
     for (const sub of staff.subscriptions) {
-      await sendPushToSub(sub, order.id, staff.id, staff.name, buildKitchenPayload(staff.id, staff.name))
+      tasks.push(sendPushToSub(sub, order.id, staff.id, staff.name, buildKitchenPayload(staff.id, staff.name)))
     }
   }
-
-  // Send to pay staff (Cha-Ching).
   for (const staff of payStaff) {
     for (const sub of staff.subscriptions) {
-      await sendPushToSub(sub, order.id, staff.id, staff.name, buildPayPayload(staff.id, staff.name))
+      tasks.push(sendPushToSub(sub, order.id, staff.id, staff.name, buildPayPayload(staff.id, staff.name)))
     }
   }
+  await Promise.allSettled(tasks)
 }
 
 /** Helper: format total VND for push body. */
@@ -202,11 +202,13 @@ export async function sendDoneOrderPush(order: OrderForPush): Promise<void> {
     actions: [{ action: 'view', title: '👀 Thu tiền' }],
   })
 
+  const tasks: Promise<void>[] = []
   for (const staff of eligible) {
     for (const sub of staff.subscriptions) {
-      await sendPushToSub(sub, order.id, staff.id, staff.name, buildPayloadFor(staff.id, staff.name))
+      tasks.push(sendPushToSub(sub, order.id, staff.id, staff.name, buildPayloadFor(staff.id, staff.name)))
     }
   }
+  await Promise.allSettled(tasks)
 }
 
 /**
@@ -231,7 +233,7 @@ export async function sendTestPush(staffId: string, staffName: string): Promise<
 
   let sent = 0
   let failed = 0
-  for (const sub of subs) {
+  const tasks = subs.map(async (sub) => {
     const subscription = {
       endpoint: sub.endpoint,
       expirationTime: null,
@@ -257,7 +259,8 @@ export async function sendTestPush(staffId: string, staffName: string): Promise<
         }
       }
     }
-  }
+  })
+  await Promise.allSettled(tasks)
   return { sent, failed }
 }
 

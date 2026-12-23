@@ -48,6 +48,8 @@ interface CafeState {
   setCartCustomer: (name: string) => void
   setCartDiscount: (code: string) => void
   addToCart: (item: Omit<CartItem, 'qty' | 'notes'>) => void
+  decrementMenuItem: (menuId: string) => void
+  splitCartItem: (i: number) => void
   updateQty: (i: number, delta: number) => void
   toggleNote: (i: number, note: string) => void
   clearCart: () => void
@@ -59,6 +61,10 @@ interface CafeState {
   // cart sheet open
   cartSheetOpen: boolean
   setCartSheetOpen: (b: boolean) => void
+
+  // order submit guard
+  submittingOrder: boolean
+  setSubmittingOrder: (b: boolean) => void
 }
 
 export const useCafeStore = create<CafeState>()(
@@ -109,6 +115,44 @@ export const useCafeStore = create<CafeState>()(
           return { cart: [...s.cart, { ...item, qty: 1, notes: [] }] }
         }),
 
+      decrementMenuItem: (menuId) =>
+        set((s) => {
+          const next = [...s.cart]
+          let targetIdx = -1
+          for (let i = next.length - 1; i >= 0; i--) {
+            if (next[i].menuId === menuId && next[i].notes.length === 0) {
+              targetIdx = i
+              break
+            }
+          }
+          if (targetIdx === -1) {
+            for (let i = next.length - 1; i >= 0; i--) {
+              if (next[i].menuId === menuId) {
+                targetIdx = i
+                break
+              }
+            }
+          }
+          if (targetIdx === -1) return s
+          next[targetIdx] = { ...next[targetIdx], qty: next[targetIdx].qty - 1 }
+          if (next[targetIdx].qty <= 0) next.splice(targetIdx, 1)
+          return { cart: next }
+        }),
+
+      splitCartItem: (i) =>
+        set((s) => {
+          const item = s.cart[i]
+          if (!item) return s
+          const next = [...s.cart]
+          if (item.qty > 1) {
+            next[i] = { ...item, qty: item.qty - 1 }
+            next.splice(i + 1, 0, { ...item, qty: 1, notes: [] })
+          } else {
+            next.splice(i + 1, 0, { ...item, qty: 1, notes: [] })
+          }
+          return { cart: next }
+        }),
+
       updateQty: (i, delta) =>
         set((s) => {
           const next = [...s.cart]
@@ -138,6 +182,9 @@ export const useCafeStore = create<CafeState>()(
 
       cartSheetOpen: false,
       setCartSheetOpen: (b) => set({ cartSheetOpen: b }),
+
+      submittingOrder: false,
+      setSubmittingOrder: (b) => set({ submittingOrder: b }),
     }),
     {
       name: 'cfh-store',

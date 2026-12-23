@@ -2,13 +2,13 @@
 
 import { useEffect, useState } from 'react'
 import { useCafeStore, cartTotal } from '@/store/cafe-store'
-import { fmtVND, NOTES_OPTIONS, getDeviceId } from '@/lib/format'
+import { submitCartOrder } from '@/lib/create-order'
+import { fmtVND, NOTES_OPTIONS } from '@/lib/format'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetFooter } from '@/components/ui/sheet'
-import { Trash2, Plus, Minus, Home, ShoppingBag, Table2 } from 'lucide-react'
-import { toast } from 'sonner'
+import { Trash2, Plus, Minus, Home, ShoppingBag, Table2, Split, Loader2 } from 'lucide-react'
 
 export function CartSheet() {
   const cart = useCafeStore((s) => s.cart)
@@ -25,6 +25,8 @@ export function CartSheet() {
   const setCartDiscount = useCafeStore((s) => s.setCartDiscount)
   const cartTableCode = useCafeStore((s) => s.cartTableCode)
   const setCartTable = useCafeStore((s) => s.setCartTable)
+  const splitCartItem = useCafeStore((s) => s.splitCartItem)
+  const submittingOrder = useCafeStore((s) => s.submittingOrder)
 
   const [tables, setTables] = useState<{ id: string; code: string; status: string }[]>([])
 
@@ -37,7 +39,7 @@ export function CartSheet() {
       const selected = useCafeStore.getState().cartTableCode
       if (selected) {
         const match = list.find((t) => t.code === selected)
-        if (!match || match.status === 'occupied') {
+        if (!match) {
           setCartTable(null)
         }
       }
@@ -103,16 +105,28 @@ export function CartSheet() {
                 >
                   <Table2 className="size-3 mr-1 inline" /> Chọn bàn
                 </button>
-                {tables.map((t) => (
-                  <button
-                    key={t.id}
-                    onClick={() => setCartTable(t.code)}
-                    disabled={t.status === 'occupied' && t.code !== cartTableCode}
-                    className={`px-3 py-1.5 rounded-full text-xs border ${cartTableCode === t.code ? 'bg-primary text-primary-foreground border-primary' : 'border-border bg-card'} ${t.status === 'occupied' && t.code !== cartTableCode ? 'opacity-40' : ''}`}
-                  >
-                    {t.code}
-                  </button>
-                ))}
+                {tables.map((t) => {
+                  const selected = cartTableCode === t.code
+                  const occupied = t.status === 'occupied'
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setCartTable(t.code)}
+                      className={`px-3 py-1.5 rounded-full text-xs border flex items-center gap-1.5 ${
+                        selected
+                          ? 'bg-primary text-primary-foreground border-primary'
+                          : occupied
+                          ? 'border-amber-400 bg-amber-50/70 dark:bg-amber-950/30 text-foreground'
+                          : 'border-border bg-card'
+                      }`}
+                    >
+                      {occupied && <span className={`size-2 rounded-full ${selected ? 'bg-amber-300' : 'bg-amber-500'}`} />}
+                      <span>{t.code}</span>
+                      {occupied && <span className={`text-[10px] ${selected ? 'text-primary-foreground/85' : 'text-muted-foreground'}`}>Đang ngồi</span>}
+                    </button>
+                  )
+                })}
               </div>
             </div>
           )}
@@ -153,12 +167,13 @@ export function CartSheet() {
                       {fmtVND(c.price * c.qty)}
                     </b>
                   </div>
-                  <div className="flex flex-wrap gap-1 mt-2">
+                  <div className="flex flex-wrap items-center gap-1 mt-2">
                     {NOTES_OPTIONS.map((n) => {
                       const on = c.notes.includes(n)
                       return (
                         <button
                           key={n}
+                          type="button"
                           onClick={() => toggleNote(i, n)}
                           className={`px-2.5 py-1 rounded-full text-xs border ${on ? 'bg-primary text-primary-foreground border-primary' : 'border-border bg-card text-muted-foreground'}`}
                         >
@@ -166,6 +181,14 @@ export function CartSheet() {
                         </button>
                       )
                     })}
+                    <button
+                      type="button"
+                      onClick={() => splitCartItem(i)}
+                      className="px-2.5 py-1 rounded-full text-xs border border-dashed border-primary/60 text-primary flex items-center gap-1 hover:bg-primary/5"
+                      title="Tách thành 1 ly riêng để ghi chú khác"
+                    >
+                      <Split className="size-3" /> Tách ly
+                    </button>
                   </div>
                 </div>
               ))}
@@ -179,40 +202,18 @@ export function CartSheet() {
             <b className="text-2xl text-primary" style={{ fontFamily: 'var(--font-oswald)' }}>{fmtVND(total)}</b>
           </div>
           <Button
-            disabled={cart.length === 0}
+            disabled={cart.length === 0 || submittingOrder}
             className="w-full btn-push"
             size="lg"
-            onClick={async () => {
-              try {
-                const { user } = useCafeStore.getState()
-                if (!user) return
-                const r = await fetch('/api/orders', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    action: 'create',
-                    customer: cartCustomer || 'Khách lẻ',
-                    tableCode: cartTableCode,
-                    type: cartType,
-                    discountCode: cartDiscountCode || undefined,
-                    items: cart,
-                    by: user.name,
-                    device: getDeviceId(),
-                  }),
-                })
-                const d = await r.json()
-                if (!r.ok) throw new Error(d.error)
-                const { broadcastOrderNew } = await import('@/lib/socket-client')
-                broadcastOrderNew('cafe', d.order)
-                clearCart()
-                setOpen(false)
-                toast.success(`✓ Đã gửi ${d.order.code} — mọi thiết bị thấy ngay`)
-              } catch (e) {
-                toast.error((e as Error).message)
-              }
-            }}
+            onClick={() => void submitCartOrder()}
           >
-            Gửi đơn → Quầy pha
+            {submittingOrder ? (
+              <>
+                <Loader2 className="size-4 mr-1.5 animate-spin" /> Đang gửi...
+              </>
+            ) : (
+              'Gửi đơn → Quầy pha'
+            )}
           </Button>
         </SheetFooter>
       </SheetContent>

@@ -1,15 +1,14 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { toast } from 'sonner'
 import { useCafeStore } from '@/store/cafe-store'
 import { fmtVND, fmtTime, minsAgo } from '@/lib/format'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
-import { Card, CardContent } from '@/components/ui/card'
 import { getSocket, broadcastOrderUpdate } from '@/lib/socket-client'
-import { Play, Check, X, Clock, Flame, Hourglass, Vibrate, AlertCircle, Volume2 } from 'lucide-react'
+import { Play, Check, X, Clock, Flame, Hourglass, Vibrate, Volume2, Zap, User, Loader2 } from 'lucide-react'
 
 export interface OrderDTO {
   id: string
@@ -34,300 +33,90 @@ export interface OrderDTO {
   items: { id: string; icon: string; name: string; price: number; qty: number; notes: string | null }[]
 }
 
+function sortFifo(list: OrderDTO[]): OrderDTO[] {
+  return [...list].sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
+}
+
+function isSameOrderList(prev: OrderDTO[], next: OrderDTO[]): boolean {
+  return (
+    prev.length === next.length &&
+    prev.every(
+      (o, i) =>
+        o.id === next[i]?.id &&
+        o.status === next[i]?.status &&
+        o.assignedTo === next[i]?.assignedTo &&
+        o.updatedAt === next[i]?.updatedAt
+    )
+  )
+}
+
 export function KitchenView() {
   const user = useCafeStore((s) => s.user)
   const [wait, setWait] = useState<OrderDTO[]>([])
   const [making, setMaking] = useState<OrderDTO[]>([])
   const [loading, setLoading] = useState(true)
+  const [selectedDrink, setSelectedDrink] = useState<string | null>(null)
+  const [makingFilter, setMakingFilter] = useState<'all' | 'mine'>('all')
+  const [busyIds, setBusyIds] = useState<Set<string>>(new Set())
+  const [batchBusy, setBatchBusy] = useState(false)
+  const [, setTick] = useState(0)
   const audioRef = useRef<HTMLAudioElement | null>(null)
-
-  // Synchronous set of recently-seen order IDs — used to dedup the
-  // toast/sound when both server-side AND client-side broadcast fire for
-  // the same order (React state updates are async, so setWait alone
-  // can't dedup rapid successive calls).
   const seenOrderIdsRef = useRef<Set<string>>(new Set())
+  const pollInFlightRef = useRef(false)
 
-  // Detect iOS — Safari on iPhone/iPad does NOT support the Vibration API
-  // at all (Apple policy). We show a clear message to the user explaining
-  // that only the OS-level notification settings can vibrate iOS.
   const isIOS = typeof navigator !== 'undefined' &&
     /iPad|iPhone|iPod/.test(navigator.userAgent) &&
     !((window as any).MSStream)
 
-  // "My in-progress order" = the order this staff member is currently preparing
-  // (status='making' AND assignedTo === user.name). When this is set, the staff
-  // cannot accept another order until they finish or cancel this one.
-  const myInProgress = making.find((o) => o.assignedTo === user?.name) || null
+  const myMakingCount = useMemo(
+    () => making.filter((o) => o.assignedTo === user?.name).length,
+    [making, user?.name]
+  )
 
-  useEffect(() => {
-    void load()
-    const socket = getSocket('cafe')
-    const onNew = (o: OrderDTO) => {
-      // SYNCHRONOUS dedup using ref: prevents double-toast when both
-      // server-side AND client-side broadcast fire for the same order in
-      // rapid succession (React's async setWait can't catch this).
-      if (seenOrderIdsRef.current.has(o.id)) {
-        // Already announced — just skip the toast/sound.
-        return
-      }
-      seenOrderIdsRef.current.add(o.id)
-      // Clean up the set after 30 seconds to avoid memory bloat.
-      setTimeout(() => { seenOrderIdsRef.current.delete(o.id) }, 30000)
-
-      setWait((w) => {
-        if (w.some((x) => x.id === o.id)) return w
-        return [o, ...w]
-      })
-      if (o.by !== user?.name) {
-        toast.success(`🔔 Đơn mới ${o.code} — ${o.by}`)
-        playNotifSound(o.id)
-        tryBeep()
-      }
-    }
-    const onUpdate = (o: OrderDTO) => {
-      setWait((w) => w.filter((x) => x.id !== o.id))
-      setMaking((m) => {
-        const exists = m.some((x) => x.id === o.id)
-        if (o.status === 'making') {
-          if (exists) return m.map((x) => (x.id === o.id ? o : x))
-          return [o, ...m]
+  const drinkSummary = useMemo(() => {
+    const map = new Map<string, { icon: string; name: string; totalQty: number; orderIds: string[] }>()
+    for (const o of wait) {
+      const seenInOrder = new Set<string>()
+      for (const it of o.items) {
+        let entry = map.get(it.name)
+        if (!entry) {
+          entry = { icon: it.icon, name: it.name, totalQty: 0, orderIds: [] }
+          map.set(it.name, entry)
         }
-        if (o.status === 'done' || o.status === 'paid' || o.status === 'canceled') {
-          return m.filter((x) => x.id !== o.id)
-        }
-        return m
-      })
-      if (o.status === 'new' || o.status === 'notified') {
-        setWait((w) => (w.some((x) => x.id === o.id) ? w : [o, ...w]))
-        if (o.by !== user?.name) {
-          playNotifSound(o.id)
+        entry.totalQty += it.qty
+        if (!seenInOrder.has(it.name)) {
+          seenInOrder.add(it.name)
+          entry.orderIds.push(o.id)
         }
       }
     }
-    const onDelete = ({ id }: { id: string }) => {
-      setWait((w) => w.filter((x) => x.id !== id))
-      setMaking((m) => m.filter((x) => x.id !== id))
-    }
-    socket.on('order:new', onNew)
-    socket.on('order:update', onUpdate)
-    socket.on('order:delete', onDelete)
-    // Re-join room on reconnect — if the socket disconnects (network drop,
-    // tab sleep, mini-service restart) and auto-reconnects, it must re-join
-    // the 'cafe' room or it won't receive broadcasts.
-    const onConnect = () => {
-      socket.emit('join', 'cafe')
-      // Also refetch orders on reconnect — we might have missed events
-      // during the disconnect window.
-      void load()
-    }
-    socket.on('connect', onConnect)
-    return () => {
-      socket.off('order:new', onNew)
-      socket.off('order:update', onUpdate)
-      socket.off('order:delete', onDelete)
-      socket.off('connect', onConnect)
-    }
-  }, [user])
+    return [...map.values()].sort((a, b) => b.totalQty - a.totalQty)
+  }, [wait])
 
-  // POLLING FALLBACK: refetch orders every 10 seconds to catch any events
-  // the socket missed (e.g., if the kitchen device's socket was disconnected
-  // when the cashier created the order). This guarantees the kitchen view
-  // is never stale — worst case it lags 10s behind real-time.
-  // The kitchen view also auto-refetches when the tab becomes visible again
-  // (e.g., user switches back to the kitchen tab from another app).
-  useEffect(() => {
-    if (!user) return
-    let active = true
-    const poll = async () => {
-      if (!active) return
-      try {
-        const [r1, r2, r3] = await Promise.all([
-          fetch('/api/orders?status=new'),
-          fetch('/api/orders?status=notified'),
-          fetch('/api/orders?status=making'),
-        ])
-        const [d1, d2, d3] = await Promise.all([r1.json(), r2.json(), r3.json()])
-        if (!active) return
-        const newWait: OrderDTO[] = [...(d2.orders || []), ...((d1.orders || []).filter((n: OrderDTO) => !(d2.orders || []).some((no: OrderDTO) => no.id === n.id)))]
-        const newMaking: OrderDTO[] = d3.orders || []
-        setWait((prev) => {
-          // Only update if the set actually changed (avoid unnecessary re-renders).
-          const sameSet = prev.length === newWait.length && prev.every((o, i) => o.id === newWait[i]?.id && o.status === newWait[i]?.status)
-          return sameSet ? prev : newWait
-        })
-        setMaking((prev) => {
-          const sameSet = prev.length === newMaking.length && prev.every((o, i) => o.id === newMaking[i]?.id && o.status === newMaking[i]?.status)
-          return sameSet ? prev : newMaking
-        })
-      } catch (e) {
-        // Network error — retry on next tick.
-      }
-    }
-    // Poll every 10 seconds.
-    const interval = setInterval(poll, 10000)
-    // Also poll when the tab becomes visible again (user switched back).
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') void poll()
-    }
-    document.addEventListener('visibilitychange', onVisibility)
-    return () => {
-      active = false
-      clearInterval(interval)
-      document.removeEventListener('visibilitychange', onVisibility)
-    }
-  }, [user])
+  const totalWaitingCups = useMemo(
+    () => drinkSummary.reduce((s, d) => s + d.totalQty, 0),
+    [drinkSummary]
+  )
 
-  // Listen for the global 'dke-notif-received' event (dispatched by
-  // register-sw.tsx when the SW postMessages that a push arrived). On
-  // receiving this, we trigger a vibration burst immediately so the staff
-  // gets haptic feedback on Android Chrome even before the wait list
-  // refetches from the API.
-  useEffect(() => {
-    if (isIOS) return // iOS doesn't support Vibration API
-    if (!('vibrate' in navigator)) return
-    const onPushReceived = () => {
-      try { navigator.vibrate([600, 100, 600, 100, 600]) } catch {}
-    }
-    window.addEventListener('dke-notif-received', onPushReceived)
-    return () => window.removeEventListener('dke-notif-received', onPushReceived)
-  }, [isIOS])
+  const activeDrink = drinkSummary.some((d) => d.name === selectedDrink) ? selectedDrink : null
 
-  // Continuous vibration while there is at least one order waiting to be
-  // accepted AND the current staff is not already preparing another order.
-  // Honors Vibration API (Android Chrome). iOS Safari doesn't support it.
-  //
-  // Implementation notes:
-  //   - We use a SIMPLE single-pulse pattern [600] instead of a complex one
-  //     like [300,150,300,150,300]. Many Android versions only honor the
-  //     first segment of complex patterns, producing a single short buzz
-  //     instead of the expected rhythm. A single 600ms pulse is reliable.
-  //   - We use recursive setTimeout (not setInterval) to avoid throttling
-  //     gaps. setInterval can be throttled by the browser when the tab is
-  //     in background; setTimeout scheduled from the previous tick keeps
-  //     firing reliably.
-  //   - Each iteration fires immediately after the previous pattern ends
-  //     (with a tiny 50ms buffer to prevent overlap-cutting).
-  useEffect(() => {
-    if (typeof navigator === 'undefined' || !('vibrate' in navigator)) return
-    if (!user?.staffId) return // admin viewing — no vibration
-    const needsAttention = wait.length > 0 && !myInProgress
-    if (!needsAttention) {
-      try { navigator.vibrate(0) } catch {}
-      return
-    }
-    const pattern = [600] // single 600ms pulse — reliable across Android versions
-    const patternDuration = 600
-    let active = true
-    let timeoutId: ReturnType<typeof setTimeout> | undefined
-    const loop = () => {
-      if (!active) return
-      try { navigator.vibrate(pattern) } catch {}
-      // Re-fire right when pattern ends, with tiny buffer to avoid cutting.
-      timeoutId = setTimeout(loop, patternDuration + 50)
-    }
-    loop()
-    return () => {
-      active = false
-      if (timeoutId) clearTimeout(timeoutId)
-      try { navigator.vibrate(0) } catch {}
-    }
-  }, [wait.length, myInProgress, user?.staffId])
+  const visibleWait = useMemo(() => {
+    if (!activeDrink) return wait
+    return wait.filter((o) => o.items.some((it) => it.name === activeDrink))
+  }, [wait, activeDrink])
 
-  // Wake Lock API — keep the screen on while there are pending orders in the
-  // kitchen view. Without this, the device screen will turn off after the
-  // system timeout, pausing setInterval/setTimeout and breaking vibration.
-  // Released when there are no more wait orders or the staff accepts one.
-  useEffect(() => {
-    if (typeof navigator === 'undefined') return
-    if (!('wakeLock' in navigator)) return
-    if (!user?.staffId) return
-    const needsAttention = wait.length > 0 && !myInProgress
-    if (!needsAttention) return
-    let wakeLock: any = null
-    const request = async () => {
-      try {
-        wakeLock = await (navigator as any).wakeLock.request('screen')
-      } catch (e) {
-        // Wake Lock request can fail if the tab is in background or the
-        // user denied. Not critical — vibration still works in foreground.
-      }
-    }
-    void request()
-    // Re-acquire on visibility change (Wake Lock is released when tab is hidden).
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible' && !wakeLock) {
-        void request()
-      }
-    }
-    document.addEventListener('visibilitychange', onVisibility)
-    return () => {
-      document.removeEventListener('visibilitychange', onVisibility)
-      if (wakeLock?.release) {
-        try { wakeLock.release() } catch {}
-      }
-      wakeLock = null
-    }
-  }, [wait.length, myInProgress, user?.staffId])
+  const visibleMaking = useMemo(() => {
+    if (makingFilter === 'mine') return making.filter((o) => o.assignedTo === user?.name)
+    return making
+  }, [making, makingFilter, user?.name])
 
-  // Sound loop fallback for iOS / devices without Vibration API.
-  // On Android Chrome, we have continuous vibration to alert staff.
-  // On iOS Safari, vibration is NOT supported (Apple policy). So we
-  // loop the "Ho Ho Ho" sound effect continuously as a fallback alert.
-  // Stops when: staff accepts an order (myInProgress set) OR no more
-  // wait orders OR the user navigates away.
-  //
-  // Loop interval: 6 seconds (per user request) — gives the ~2.5s clip
-  // time to finish, then a ~3.5s pause before replaying, so it's clearly
-  // an alert rhythm rather than a single long sound.
-  useEffect(() => {
-    if (!user?.staffId) return
-    const needsAttention = wait.length > 0 && !myInProgress
-    if (!needsAttention) return
-    // Only loop sound if vibration is unavailable (iOS or desktop).
-    const hasVibration = !isIOS && 'vibrate' in navigator
-    if (hasVibration) return // vibration handles the alert — sound would be annoying
-    // For iOS / non-vibration devices, loop the sound every 6 seconds.
-    const audio = audioRef.current
-    if (!audio) return
-    let active = true
-    let timeoutId: ReturnType<typeof setTimeout> | undefined
-    const loop = () => {
-      if (!active) return
-      try {
-        audio.currentTime = 0
-        void audio.play().catch(() => {})
-      } catch {}
-      // The clip is ~2.5 seconds. Replay every 6s per user request.
-      timeoutId = setTimeout(loop, 6000)
-    }
-    loop()
-    return () => {
-      active = false
-      if (timeoutId) clearTimeout(timeoutId)
-      try { audio.pause() } catch {}
-    }
-  }, [wait.length, myInProgress, user?.staffId, isIOS])
-
-  /**
-   * Play the uploaded "Ho Ho Ho Merry Christmas" sound for new-order notifications.
-   * Foreground playback works without any extra permission since the staff has
-   * already clicked to log in (satisfying browser autoplay policy).
-   *
-   * Deduplication: if `orderId` is provided and the same order's sound was
-   * played within the last 5 seconds, this is a no-op. This avoids
-   * double-playing when both the socket event AND the SW postMessage fire
-   * for the same order.
-   */
-  function playNotifSound(orderId?: string) {
+  const playNotifSound = useCallback((orderId?: string) => {
     if (orderId) {
       const key = orderId
       const now = Date.now()
       const lastKey = (window as any).__lastSoundKey || ''
       const lastAt = (window as any).__lastSoundAt || 0
-      if (key === lastKey && now - lastAt < 5000) {
-        // Same sound played <5s ago — skip to avoid duplicate.
-        return
-      }
+      if (key === lastKey && now - lastAt < 5000) return
       ;(window as any).__lastSoundKey = key
       ;(window as any).__lastSoundAt = now
     }
@@ -341,73 +130,297 @@ export function KitchenView() {
     } catch {
       tryBeep()
     }
+  }, [])
+
+  const applyOrders = useCallback((orders: OrderDTO[]) => {
+    const newWait = sortFifo(orders.filter((o) => o.status === 'new' || o.status === 'notified'))
+    const newMaking = sortFifo(orders.filter((o) => o.status === 'making'))
+    setWait((prev) => (isSameOrderList(prev, newWait) ? prev : newWait))
+    setMaking((prev) => (isSameOrderList(prev, newMaking) ? prev : newMaking))
+  }, [])
+
+  const fetchActiveOrders = useCallback(async (showSpinner: boolean) => {
+    if (!showSpinner && pollInFlightRef.current) return
+    pollInFlightRef.current = true
+    if (showSpinner) setLoading(true)
+    try {
+      const r = await fetch('/api/orders?status=new,notified,making&sort=asc')
+      const d = await r.json()
+      if (r.ok) applyOrders(d.orders || [])
+    } catch {
+      // Network error — retry on next tick.
+    } finally {
+      pollInFlightRef.current = false
+      if (showSpinner) setLoading(false)
+    }
+  }, [applyOrders])
+
+  // Refresh waiting-time badges and urgency borders every 30s.
+  useEffect(() => {
+    const timer = setInterval(() => setTick((t) => t + 1), 30000)
+    return () => clearInterval(timer)
+  }, [])
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void fetchActiveOrders(true)
+    const socket = getSocket('cafe')
+    const onNew = (o: OrderDTO) => {
+      if (seenOrderIdsRef.current.has(o.id)) return
+      seenOrderIdsRef.current.add(o.id)
+      setTimeout(() => { seenOrderIdsRef.current.delete(o.id) }, 30000)
+
+      setWait((w) => {
+        if (w.some((x) => x.id === o.id)) return w
+        return sortFifo([...w, o])
+      })
+      if (o.by !== user?.name) {
+        toast.success(`🔔 Đơn mới ${o.code} — ${o.by || 'Khách'}`)
+        playNotifSound(o.id)
+        tryBeep()
+      }
+    }
+    const onUpdate = (o: OrderDTO) => {
+      setWait((w) => w.filter((x) => x.id !== o.id))
+      setMaking((m) => {
+        const exists = m.some((x) => x.id === o.id)
+        if (o.status === 'making') {
+          if (exists) return sortFifo(m.map((x) => (x.id === o.id ? o : x)))
+          return sortFifo([...m, o])
+        }
+        if (o.status === 'done' || o.status === 'paid' || o.status === 'canceled') {
+          return m.filter((x) => x.id !== o.id)
+        }
+        return m
+      })
+      if (o.status === 'new' || o.status === 'notified') {
+        setWait((w) => (w.some((x) => x.id === o.id) ? w : sortFifo([...w, o])))
+        if (o.by !== user?.name) {
+          playNotifSound(o.id)
+        }
+      }
+    }
+    const onDelete = ({ id }: { id: string }) => {
+      setWait((w) => w.filter((x) => x.id !== id))
+      setMaking((m) => m.filter((x) => x.id !== id))
+    }
+    const onConnect = () => {
+      socket.emit('join', 'cafe')
+      void fetchActiveOrders(false)
+    }
+    socket.on('order:new', onNew)
+    socket.on('order:update', onUpdate)
+    socket.on('order:delete', onDelete)
+    socket.on('connect', onConnect)
+    return () => {
+      socket.off('order:new', onNew)
+      socket.off('order:update', onUpdate)
+      socket.off('order:delete', onDelete)
+      socket.off('connect', onConnect)
+    }
+  }, [user, fetchActiveOrders, playNotifSound])
+
+  // Fast single-request 3s polling fallback (critical when cloud runs without public WS port).
+  useEffect(() => {
+    if (!user) return
+    const interval = setInterval(() => {
+      void fetchActiveOrders(false)
+    }, 3000)
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void fetchActiveOrders(false)
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      clearInterval(interval)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [user, fetchActiveOrders])
+
+  // Vibration burst when SW push arrives on Android Chrome.
+  useEffect(() => {
+    if (isIOS) return
+    if (!('vibrate' in navigator)) return
+    const onPushReceived = () => {
+      try { navigator.vibrate([600, 100, 600, 100, 600]) } catch {}
+    }
+    window.addEventListener('dke-notif-received', onPushReceived)
+    return () => window.removeEventListener('dke-notif-received', onPushReceived)
+  }, [isIOS])
+
+  // Continuous vibration when idle and there are waiting orders.
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('vibrate' in navigator)) return
+    if (!user?.staffId) return
+    const needsAttention = wait.length > 0 && myMakingCount === 0
+    if (!needsAttention) {
+      try { navigator.vibrate(0) } catch {}
+      return
+    }
+    const pattern = [600]
+    let active = true
+    let timeoutId: ReturnType<typeof setTimeout> | undefined
+    const loop = () => {
+      if (!active) return
+      try { navigator.vibrate(pattern) } catch {}
+      timeoutId = setTimeout(loop, 650)
+    }
+    loop()
+    return () => {
+      active = false
+      if (timeoutId) clearTimeout(timeoutId)
+      try { navigator.vibrate(0) } catch {}
+    }
+  }, [wait.length, myMakingCount, user?.staffId])
+
+  // Wake Lock API while waiting orders need attention.
+  useEffect(() => {
+    if (typeof navigator === 'undefined') return
+    if (!('wakeLock' in navigator)) return
+    if (!user?.staffId) return
+    const needsAttention = wait.length > 0 && myMakingCount === 0
+    if (!needsAttention) return
+    let wakeLock: any = null
+    const request = async () => {
+      try {
+        wakeLock = await (navigator as any).wakeLock.request('screen')
+      } catch {}
+    }
+    void request()
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && !wakeLock) {
+        void request()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      if (wakeLock?.release) {
+        try { wakeLock.release() } catch {}
+      }
+      wakeLock = null
+    }
+  }, [wait.length, myMakingCount, user?.staffId])
+
+  // Sound loop fallback for iOS / devices without Vibration API.
+  useEffect(() => {
+    if (!user?.staffId) return
+    const needsAttention = wait.length > 0 && myMakingCount === 0
+    if (!needsAttention) return
+    const hasVibration = !isIOS && 'vibrate' in navigator
+    if (hasVibration) return
+    const audio = audioRef.current
+    if (!audio) return
+    let active = true
+    let timeoutId: ReturnType<typeof setTimeout> | undefined
+    const loop = () => {
+      if (!active) return
+      try {
+        audio.currentTime = 0
+        void audio.play().catch(() => {})
+      } catch {}
+      timeoutId = setTimeout(loop, 6000)
+    }
+    loop()
+    return () => {
+      active = false
+      if (timeoutId) clearTimeout(timeoutId)
+      try { audio.pause() } catch {}
+    }
+  }, [wait.length, myMakingCount, user?.staffId, isIOS])
+
+  function setOrderBusy(id: string, busy: boolean) {
+    setBusyIds((prev) => {
+      const next = new Set(prev)
+      if (busy) next.add(id)
+      else next.delete(id)
+      return next
+    })
   }
 
-  async function load() {
-    setLoading(true)
+  async function acceptBatch(orderIds: string[]) {
+    if (batchBusy || orderIds.length === 0) return
+    const u = useCafeStore.getState().user
+    if (!u) return
+    setBatchBusy(true)
+    let acceptedCount = 0
+    let takenCount = 0
     try {
-      // Wait column = orders awaiting acceptance (new OR notified).
-      const r = await fetch('/api/orders?status=new')
-      const d = await r.json()
-      const waitList: OrderDTO[] = d.orders || []
-      const r2 = await fetch('/api/orders?status=notified')
-      const d2 = await r2.json()
-      const notifiedList: OrderDTO[] = d2.orders || []
-      // Notified orders appear first (waiting longest), then new.
-      const merged = [...notifiedList, ...waitList.filter((n) => !notifiedList.some((no) => no.id === n.id))]
-      setWait(merged)
-      const r3 = await fetch('/api/orders?status=making')
-      const d3 = await r3.json()
-      setMaking(d3.orders || [])
+      const results = await Promise.allSettled(
+        orderIds.map(async (orderId) => {
+          const r = await fetch('/api/orders/accept', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ orderId, staffId: u.staffId, staffName: u.name }),
+          })
+          const d = await r.json()
+          if (!r.ok) throw new Error(d.error)
+          return d
+        })
+      )
+      const claimedOrders: OrderDTO[] = []
+      for (const res of results) {
+        if (res.status === 'fulfilled') {
+          if (res.value.alreadyAccepted) takenCount++
+          else {
+            acceptedCount++
+            claimedOrders.push(res.value.order)
+            broadcastOrderUpdate('cafe', res.value.order)
+          }
+        }
+      }
+      if (claimedOrders.length > 0) {
+        const claimedIds = new Set(claimedOrders.map((o) => o.id))
+        setWait((w) => w.filter((x) => !claimedIds.has(x.id)))
+        setMaking((m) => sortFifo([...m.filter((x) => !claimedIds.has(x.id)), ...claimedOrders]))
+        toast.success(`Đã nhận ${acceptedCount} đơn${takenCount ? ` (${takenCount} đơn đã có người nhận)` : ''}`)
+      } else if (takenCount > 0) {
+        toast.info('Các đơn này đã có người nhận')
+      }
+      setSelectedDrink(null)
+    } catch (e) {
+      toast.error((e as Error).message)
     } finally {
-      setLoading(false)
+      setBatchBusy(false)
+      void fetchActiveOrders(false)
     }
   }
 
-  async function doAction(act: 'start' | 'finish' | 'cancel', id: string) {
+  async function doAction(act: 'start' | 'finish' | 'quickFinish' | 'cancel', id: string) {
+    if (busyIds.has(id)) return
+    setOrderBusy(id, true)
     try {
+      const u = useCafeStore.getState().user
       if (act === 'start') {
-        // 1-order-at-a-time guard: client-side check before the call.
-        if (myInProgress) {
-          toast.error(`Bạn đang pha ${myInProgress.code}. Hoàn thành hoặc hủy trước khi nhận đơn khác.`)
-          return
-        }
-        // "Start making" = accept for preparation (uses accept endpoint,
-        // which is also reachable from the SW notification action).
-        const u = useCafeStore.getState().user
         const r = await fetch('/api/orders/accept', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ orderId: id, staffId: u?.staffId, staffName: u?.name }),
         })
         const d = await r.json()
-        if (!r.ok) {
-          // 409 = 1-order-at-a-time rule violated on backend side (e.g. accepted
-          // via SW from another tab). Show the in-progress code in the toast.
-          if (r.status === 409 && d.inProgressCode) {
-            throw new Error(`Bạn đang pha ${d.inProgressCode}. Hoàn thành hoặc hủy trước khi nhận đơn khác.`)
-          }
-          throw new Error(d.error)
-        }
+        if (!r.ok) throw new Error(d.error)
         broadcastOrderUpdate('cafe', d.order)
         setWait((w) => w.filter((x) => x.id !== id))
         if (!d.alreadyAccepted) {
-          setMaking((m) => [d.order, ...m])
+          setMaking((m) => sortFifo([...m.filter((x) => x.id !== id), d.order]))
           toast.success(`Bắt đầu pha ${d.order.code}`)
         } else {
+          setMaking((m) =>
+            d.order.status === 'making' ? sortFifo([...m.filter((x) => x.id !== id), d.order]) : m.filter((x) => x.id !== id)
+          )
           toast.info(`${d.order.code} đã có người nhận`)
         }
       } else {
-        const status = act === 'finish' ? 'done' : 'canceled'
+        const status = act === 'cancel' ? 'canceled' : 'done'
         const r = await fetch('/api/orders', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'update', id, status }),
+          body: JSON.stringify({ action: 'update', id, status, by: u?.name, staffId: u?.staffId }),
         })
         const d = await r.json()
         if (!r.ok) throw new Error(d.error)
         broadcastOrderUpdate('cafe', d.order)
-        if (act === 'finish') {
+        if (act === 'finish' || act === 'quickFinish') {
+          setWait((w) => w.filter((x) => x.id !== id))
           setMaking((m) => m.filter((x) => x.id !== id))
           toast.success(`✓ ${d.order.code} xong — chờ thu tiền`)
         } else {
@@ -418,53 +431,35 @@ export function KitchenView() {
       }
     } catch (e) {
       toast.error((e as Error).message)
+    } finally {
+      setOrderBusy(id, false)
     }
   }
 
   return (
     <div className="space-y-4">
-      {/* Hidden audio element for foreground notification sound. */}
       <audio ref={audioRef} src="/notif.mp3" preload="auto" />
 
-      <h2 className="text-xl font-semibold uppercase tracking-wide" style={{ fontFamily: 'var(--font-oswald)' }}>
-        ☕ Quầy pha
-      </h2>
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <h2 className="text-xl font-semibold uppercase tracking-wide" style={{ fontFamily: 'var(--font-oswald)' }}>
+          ☕ Quầy pha
+        </h2>
+        <span className="text-xs text-muted-foreground">
+          Ưu tiên đơn cũ lên trước (FIFO)
+          {myMakingCount > 0 && ` · Bạn đang pha ${myMakingCount} đơn`}
+        </span>
+      </div>
 
-      {/* 1-order-at-a-time banner — visible when this staff already has an order in making. */}
-      {myInProgress && (
-        <div className="bg-amber-50 dark:bg-amber-950/30 border-2 border-amber-400 dark:border-amber-700 rounded-2xl p-3 flex items-start gap-3">
-          <AlertCircle className="size-5 text-amber-600 shrink-0 mt-0.5" />
-          <div className="text-sm flex-1">
-            <b className="text-amber-900 dark:text-amber-100">
-              Bạn đang pha đơn {myInProgress.code}
-            </b>
-            <p className="text-xs text-amber-800 dark:text-amber-200 mt-1">
-              Mỗi nhân viên chỉ pha <b>1 đơn lúc một thời điểm</b>. Hoàn thành hoặc hủy đơn này trước khi nhận đơn khác.
-            </p>
-            <div className="mt-2 flex gap-2">
-              <Button size="sm" className="bg-emerald-600 hover:bg-emerald-700" onClick={() => doAction('finish', myInProgress.id)}>
-                <Check className="size-3.5 mr-1" /> Xong {myInProgress.code}
-              </Button>
-              <Button size="sm" variant="outline" className="text-primary border-primary" onClick={() => { if (confirm(`Hủy ${myInProgress.code}?`)) doAction('cancel', myInProgress.id) }}>
-                <X className="size-3.5 mr-1" /> Hủy
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Status indicator — shows when there's an order waiting. The message
-          differs by platform: Android Chrome vibrates + plays sound; iOS only
-          plays sound (Apple doesn't support Vibration API in the browser). */}
-      {wait.length > 0 && !myInProgress && user?.staffId && (
+      {/* Status indicator when idle with waiting orders */}
+      {wait.length > 0 && myMakingCount === 0 && user?.staffId && (
         isIOS ? (
           <motion.div
             initial={{ opacity: 0, x: -20 }}
             animate={{ opacity: 1, x: 0 }}
             className="glass border border-primary/40 rounded-xl px-3 py-2 flex items-center gap-2 text-xs text-primary glow"
           >
-            <Volume2 className="size-4 float" />
-            <span>🔔 Đang phát âm thanh "Ho Ho Ho" liên tục để báo có đơn chờ — bấm "Nhận pha" để dừng. iOS không hỗ trợ rung; bật âm thanh hệ thống để nghe rõ.</span>
+            <Volume2 className="size-4 float shrink-0" />
+            <span>🔔 Đang phát âm thanh &quot;Ho Ho Ho&quot; liên tục để báo có đơn chờ — bấm &quot;Nhận pha&quot; hoặc &quot;Xong ngay&quot; để dừng.</span>
           </motion.div>
         ) : 'vibrate' in navigator ? (
           <motion.div
@@ -472,8 +467,8 @@ export function KitchenView() {
             animate={{ opacity: 1, x: 0 }}
             className="glass border border-primary/40 rounded-xl px-3 py-2 flex items-center gap-2 text-xs text-primary glow"
           >
-            <Vibrate className="size-4 float" />
-            <span>Thiết bị đang rung liên tục + phát âm thanh để báo có đơn chờ — bấm "Nhận pha" để dừng.</span>
+            <Vibrate className="size-4 float shrink-0" />
+            <span>Thiết bị đang rung liên tục + phát âm thanh báo có đơn chờ — bấm &quot;Nhận pha&quot; hoặc &quot;Xong ngay&quot; để dừng.</span>
           </motion.div>
         ) : (
           <motion.div
@@ -481,10 +476,75 @@ export function KitchenView() {
             animate={{ opacity: 1, x: 0 }}
             className="glass border border-primary/40 rounded-xl px-3 py-2 flex items-center gap-2 text-xs text-primary"
           >
-            <Volume2 className="size-4 float" />
-            <span>🔔 Đang phát âm thanh để báo có đơn chờ — thiết bị này không hỗ trợ rung.</span>
+            <Volume2 className="size-4 float shrink-0" />
+            <span>🔔 Đang phát âm thanh báo có đơn chờ — thiết bị này không hỗ trợ rung.</span>
           </motion.div>
         )
+      )}
+
+      {/* Batch Summary Bar — aggregate drinks across waiting orders */}
+      {drinkSummary.length > 0 && (
+        <div className="bg-card border border-border rounded-2xl p-3 space-y-2.5 shadow-sm">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-1.5 text-sm font-semibold">
+              <Zap className="size-4 text-amber-500" />
+              <span>Gom món đang chờ ({totalWaitingCups} ly · {wait.length} đơn)</span>
+            </div>
+            {activeDrink && (
+              <Button
+                type="button"
+                size="sm"
+                disabled={batchBusy}
+                onClick={() => void acceptBatch(visibleWait.map((o) => o.id))}
+                className="h-8 btn-push"
+              >
+                {batchBusy ? (
+                  <>
+                    <Loader2 className="size-3.5 mr-1 animate-spin" /> Đang nhận...
+                  </>
+                ) : (
+                  <>
+                    <Play className="size-3.5 mr-1" /> Nhận cả {visibleWait.length} đơn
+                  </>
+                )}
+              </Button>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              onClick={() => setSelectedDrink(null)}
+              className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors ${
+                !activeDrink
+                  ? 'bg-primary text-primary-foreground border-primary'
+                  : 'bg-background border-border text-muted-foreground hover:bg-accent'
+              }`}
+            >
+              Tất cả ({wait.length})
+            </button>
+            {drinkSummary.map((d) => {
+              const on = activeDrink === d.name
+              return (
+                <button
+                  key={d.name}
+                  type="button"
+                  onClick={() => setSelectedDrink(on ? null : d.name)}
+                  className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors flex items-center gap-1 ${
+                    on
+                      ? 'bg-amber-500 text-white border-amber-500 shadow-sm'
+                      : 'bg-background border-border text-foreground hover:bg-accent'
+                  }`}
+                >
+                  <span>{d.icon}</span>
+                  <span>{d.name}</span>
+                  <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold ${on ? 'bg-white/25' : 'bg-primary/10 text-primary'}`}>
+                    ×{d.totalQty}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        </div>
       )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -494,35 +554,81 @@ export function KitchenView() {
             <div className="flex items-center gap-2 font-semibold text-sm uppercase tracking-wide" style={{ fontFamily: 'var(--font-oswald)' }}>
               <Hourglass className="size-4 text-amber-600" />
               Chờ pha
+              {activeDrink && (
+                <span className="text-xs font-normal normal-case text-amber-600">· lọc {activeDrink}</span>
+              )}
             </div>
-            <Badge variant="secondary">{wait.length}</Badge>
+            <Badge variant="secondary">{visibleWait.length}</Badge>
           </div>
           <div className="space-y-3">
             <AnimatePresence>
-              {wait.map((o) => (
-                <KitchenCard key={o.id} order={o} onAction={doAction} disableAccept={!!myInProgress} />
+              {visibleWait.map((o) => (
+                <KitchenCard
+                  key={o.id}
+                  order={o}
+                  currentUserName={user?.name}
+                  isAdmin={user?.role === 'admin'}
+                  highlightDrink={activeDrink}
+                  busy={busyIds.has(o.id)}
+                  onAction={doAction}
+                />
               ))}
             </AnimatePresence>
-            {wait.length === 0 && !loading && <EmptyState msg="Hết đơn chờ 🎉" />}
+            {visibleWait.length === 0 && !loading && (
+              <EmptyState msg={activeDrink ? `Không có đơn chờ món ${activeDrink}` : 'Hết đơn chờ 🎉'} />
+            )}
           </div>
         </div>
 
         {/* Making column */}
         <div>
-          <div className="flex items-center justify-between mb-3 px-3 py-2 rounded-xl border border-border bg-card">
+          <div className="flex items-center justify-between gap-2 mb-3 px-3 py-2 rounded-xl border border-border bg-card flex-wrap">
             <div className="flex items-center gap-2 font-semibold text-sm uppercase tracking-wide text-primary" style={{ fontFamily: 'var(--font-oswald)' }}>
               <Flame className="size-4" />
               Đang pha
             </div>
-            <Badge>{making.length}</Badge>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setMakingFilter('all')}
+                className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-colors ${
+                  makingFilter === 'all'
+                    ? 'bg-primary text-primary-foreground border-primary'
+                    : 'border-border bg-background text-muted-foreground'
+                }`}
+              >
+                Tất cả ({making.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setMakingFilter('mine')}
+                className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-colors ${
+                  makingFilter === 'mine'
+                    ? 'bg-emerald-600 text-white border-emerald-600'
+                    : 'border-border bg-background text-muted-foreground'
+                }`}
+              >
+                Của tôi ({myMakingCount})
+              </button>
+            </div>
           </div>
           <div className="space-y-3">
             <AnimatePresence>
-              {making.map((o) => (
-                <KitchenCard key={o.id} order={o} onAction={doAction} />
+              {visibleMaking.map((o) => (
+                <KitchenCard
+                  key={o.id}
+                  order={o}
+                  currentUserName={user?.name}
+                  isAdmin={user?.role === 'admin'}
+                  highlightDrink={activeDrink}
+                  busy={busyIds.has(o.id)}
+                  onAction={doAction}
+                />
               ))}
             </AnimatePresence>
-            {making.length === 0 && !loading && <EmptyState msg="Chưa có món đang pha" />}
+            {visibleMaking.length === 0 && !loading && (
+              <EmptyState msg={makingFilter === 'mine' ? 'Bạn chưa nhận đơn nào' : 'Chưa có món đang pha'} />
+            )}
           </div>
         </div>
       </div>
@@ -540,17 +646,35 @@ function EmptyState({ msg }: { msg: string }) {
 
 function KitchenCard({
   order,
+  currentUserName,
+  isAdmin,
+  highlightDrink,
+  busy,
   onAction,
-  disableAccept = false,
 }: {
   order: OrderDTO
-  onAction: (act: 'start' | 'finish' | 'cancel', id: string) => void
-  disableAccept?: boolean
+  currentUserName?: string
+  isAdmin?: boolean
+  highlightDrink?: string | null
+  busy?: boolean
+  onAction: (act: 'start' | 'finish' | 'quickFinish' | 'cancel', id: string) => void
 }) {
-  // Late = waiting over 8 min (covers both 'new' and 'notified' states).
-  const late = (order.status === 'new' || order.status === 'notified') && minsAgo(order.createdAt) > 8
   const mins = minsAgo(order.createdAt)
+  const isWaiting = order.status === 'new' || order.status === 'notified'
+  const isRed = mins >= 8
+  const isAmber = !isRed && mins >= 5
   const isNotified = order.status === 'notified'
+  const isMine = !!order.assignedTo && order.assignedTo === currentUserName
+
+  const urgencyClass = isRed
+    ? 'border-2 border-red-500 bg-red-50/40 dark:bg-red-950/20'
+    : isAmber
+    ? 'border-2 border-amber-500 bg-amber-50/40 dark:bg-amber-950/20'
+    : order.status === 'making'
+    ? 'border-primary'
+    : isNotified
+    ? 'border-border bg-amber-50/30 dark:bg-amber-950/10'
+    : 'border-border'
 
   return (
     <motion.div
@@ -558,7 +682,7 @@ function KitchenCard({
       initial={{ opacity: 0, y: 8 }}
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, scale: 0.95 }}
-      className={`ticket-cut bg-card border border-border rounded-2xl p-3 shadow-sm relative ${late ? 'border-primary border-2' : ''} ${order.status === 'making' ? 'border-primary' : ''} ${isNotified ? 'bg-amber-50/50 dark:bg-amber-950/20' : ''}`}
+      className={`ticket-cut bg-card border rounded-2xl p-3 shadow-sm relative ${urgencyClass}`}
     >
       <div className="flex items-center gap-2 text-xs text-muted-foreground flex-wrap">
         <b className="bg-primary text-primary-foreground px-2 py-0.5 rounded-md text-sm" style={{ fontFamily: 'var(--font-oswald)' }}>{order.code}</b>
@@ -566,25 +690,38 @@ function KitchenCard({
           {order.type === 'take' ? '🥡 Mang đi' : '🏠 Tại chỗ'}
         </span>
         {order.tableCode && <Badge variant="outline" className="text-xs">{order.tableCode}</Badge>}
-        {isNotified && <Badge variant="secondary" className="text-xs">🔔 Đã gửi thông báo</Badge>}
-        <span className="ml-auto font-mono flex items-center gap-1">
+        {order.assignedTo && (
+          <Badge
+            variant={isMine ? 'default' : 'secondary'}
+            className={`text-xs flex items-center gap-1 ${isMine ? 'bg-emerald-600 hover:bg-emerald-600 text-white' : ''}`}
+          >
+            <User className="size-3" /> {isMine ? 'Của bạn' : order.assignedTo}
+          </Badge>
+        )}
+        <span className={`ml-auto font-mono flex items-center gap-1 ${isRed ? 'text-red-600 font-bold' : isAmber ? 'text-amber-600 font-bold' : ''}`}>
           <Clock className="size-3" /> {fmtTime(order.createdAt)}
-          {mins > 0 && <span className={mins > 8 ? 'text-primary font-bold' : ''}>({mins}p)</span>}
+          {mins > 0 && <span>({mins}p)</span>}
         </span>
       </div>
 
       <div className="font-bold mt-1.5 mb-1 text-sm">
         {order.customer}
-        {order.by && <span className="text-muted-foreground font-normal"> · {order.by}</span>}
+        {order.by && <span className="text-muted-foreground font-normal"> · gọi bởi {order.by}</span>}
       </div>
 
       <ul className="text-base leading-relaxed list-disc pl-5 mb-2 space-y-0.5">
-        {order.items.map((it, i) => (
-          <li key={i}>
-            <b>{it.qty}×</b> {it.icon} {it.name}
-            {it.notes && <span className="text-primary font-semibold"> — {it.notes}</span>}
-          </li>
-        ))}
+        {order.items.map((it, i) => {
+          const matched = !!highlightDrink && it.name === highlightDrink
+          return (
+            <li
+              key={i}
+              className={matched ? 'bg-amber-100/80 dark:bg-amber-900/40 rounded px-1.5 -mx-1 font-semibold' : ''}
+            >
+              <b>{it.qty}×</b> {it.icon} {it.name}
+              {it.notes && <span className="text-primary font-semibold"> — {it.notes}</span>}
+            </li>
+          )
+        })}
       </ul>
 
       <div className="text-primary font-bold text-base mb-1" style={{ fontFamily: 'var(--font-oswald)' }}>
@@ -592,25 +729,52 @@ function KitchenCard({
       </div>
 
       <div className="border-t border-dashed border-border pt-2 mt-1 flex gap-2">
-        {order.status === 'new' || order.status === 'notified' ? (
+        {isWaiting ? (
+          <>
+            <Button
+              size="sm"
+              className="btn-push flex-1 h-10 text-sm font-semibold"
+              disabled={busy}
+              onClick={() => onAction('start', order.id)}
+            >
+              <Play className="size-4 mr-1" /> Nhận pha
+            </Button>
+            <Button
+              size="sm"
+              className="bg-emerald-600 hover:bg-emerald-700 text-white btn-push flex-1 h-10 text-sm font-semibold"
+              disabled={busy}
+              onClick={() => onAction('quickFinish', order.id)}
+            >
+              <Check className="size-4 mr-1" /> Xong ngay
+            </Button>
+          </>
+        ) : (
           <Button
             size="sm"
-            className="btn-push flex-1"
-            disabled={disableAccept}
-            title={disableAccept ? 'Bạn đang pha một đơn khác — hoàn thành hoặc hủy đơn đó trước' : undefined}
-            onClick={() => onAction('start', order.id)}
+            variant="default"
+            className="bg-emerald-600 hover:bg-emerald-700 flex-1 h-10 text-sm font-semibold"
+            disabled={busy}
+            onClick={() => {
+              if (order.assignedTo && order.assignedTo !== currentUserName && !isAdmin) {
+                if (!confirm(`Đơn ${order.code} do ${order.assignedTo} đang pha. Đánh dấu xong giúp?`)) return
+              }
+              onAction('finish', order.id)
+            }}
           >
-            <Play className="size-3.5 mr-1" /> {isNotified ? 'Nhận pha' : 'Bắt đầu pha'}
-          </Button>
-        ) : (
-          <Button size="sm" variant="default" className="bg-emerald-600 hover:bg-emerald-700 flex-1" onClick={() => onAction('finish', order.id)}>
-            <Check className="size-3.5 mr-1" /> Xong món
+            <Check className="size-4 mr-1" /> Xong món
           </Button>
         )}
-        <Button size="sm" variant="outline" className="text-primary border-primary" onClick={() => {
-          if (confirm(`Hủy ${order.code}?`)) onAction('cancel', order.id)
-        }}>
-          <X className="size-3.5" />
+        <Button
+          size="sm"
+          variant="outline"
+          className="text-primary border-primary h-10 w-10 p-0 shrink-0"
+          disabled={busy}
+          aria-label={`Hủy đơn ${order.code}`}
+          onClick={() => {
+            if (confirm(`Hủy ${order.code}?`)) onAction('cancel', order.id)
+          }}
+        >
+          <X className="size-4" />
         </Button>
       </div>
     </motion.div>
