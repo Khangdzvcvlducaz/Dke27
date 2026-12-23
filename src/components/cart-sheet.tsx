@@ -28,17 +28,26 @@ export function CartSheet() {
 
   const [tables, setTables] = useState<{ id: string; code: string; status: string }[]>([])
 
-  useEffect(() => {
-    void loadTables()
-  }, [])
-
   async function loadTables() {
     try {
       const r = await fetch('/api/tables')
       const d = await r.json()
-      setTables(d.tables || [])
+      const list: { id: string; code: string; status: string }[] = d.tables || []
+      setTables(list)
+      const selected = useCafeStore.getState().cartTableCode
+      if (selected) {
+        const match = list.find((t) => t.code === selected)
+        if (!match || match.status === 'occupied') {
+          setCartTable(null)
+        }
+      }
     } catch {}
   }
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    if (open) void loadTables()
+  }, [open])
 
   const total = cartTotal(cart)
 

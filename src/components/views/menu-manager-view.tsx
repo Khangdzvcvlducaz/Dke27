@@ -410,12 +410,13 @@ function SettingsManager() {
   }
 
   async function savePin() {
+    if (!/^\d{4}$/.test(oldPin)) return toast.error('Nhập mã PIN cũ (4 số)')
     if (!/^\d{4}$/.test(newPin)) return toast.error('PIN mới phải 4 số')
     try {
       const r = await fetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'setPin', pin: newPin, oldPin: oldPin || undefined }),
+        body: JSON.stringify({ action: 'setPin', pin: newPin, oldPin }),
       })
       const d = await r.json()
       if (!r.ok) throw new Error(d.error)

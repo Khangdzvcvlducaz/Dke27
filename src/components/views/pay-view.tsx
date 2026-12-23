@@ -42,15 +42,16 @@ export function PayView() {
     socket.on('order:new', onNew)
     socket.on('order:update', onUpdate)
     socket.on('order:delete', onDelete)
-    socket.on('connect', () => {
+    const onConnect = () => {
       socket.emit('join', 'cafe')
       void load()
-    })
+    }
+    socket.on('connect', onConnect)
     return () => {
       socket.off('order:new', onNew)
       socket.off('order:update', onUpdate)
       socket.off('order:delete', onDelete)
-      socket.off('connect')
+      socket.off('connect', onConnect)
     }
   }, [user])
 

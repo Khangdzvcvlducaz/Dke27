@@ -13,6 +13,8 @@ export async function GET() {
         name: s.name,
         view: s.view,
         hasPin: !!s.pinHash,
+        onShift: s.onShift,
+        notifyEnabled: s.notifyEnabled,
         avatar: s.avatar,
         lastLogin: s.lastLogin,
         loginCount: s.loginCount,

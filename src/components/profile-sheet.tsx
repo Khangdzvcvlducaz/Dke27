@@ -170,12 +170,19 @@ export function ProfileSheet({ open, onOpenChange }: ProfileSheetProps) {
   async function handleDisable() {
     setBusy(true)
     try {
+      const endpoint = subscription?.endpoint
       if (subscription) {
         // Unsubscribe from push service (so device stops receiving push).
         await subscription.unsubscribe()
       }
-      // Tell backend to remove this device's subscription.
-      if (user?.staffId) {
+      // Tell backend to remove only this device's subscription (fallback to staffId if missing).
+      if (endpoint) {
+        await fetch('/api/push/unsubscribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ endpoint, staffId: user?.staffId }),
+        })
+      } else if (user?.staffId) {
         await fetch('/api/push/unsubscribe', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -347,7 +354,7 @@ export function ProfileSheet({ open, onOpenChange }: ProfileSheetProps) {
                   <ul className="list-disc pl-4 space-y-0.5">
                     <li><b>Chrome/Edge (Android)</b>: mở menu ⋮ → Settings → Site settings → Notifications → cho phép.</li>
                     <li><b>Safari (iOS)</b>: cài app vào màn hình chính, mở Settings iOS → App → Notifications → bật.</li>
-                    <li><b>Chrome (Desktop)</b>: nhấp 🔒 bên thanh адрес → Site settings → Notifications → Allow.</li>
+                    <li><b>Chrome (Desktop)</b>: nhấp 🔒 bên thanh địa chỉ → Site settings → Notifications → Allow.</li>
                   </ul>
                 </div>
               )}

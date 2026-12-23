@@ -156,12 +156,22 @@ export async function POST(req: NextRequest) {
         data.payMethod = payMethod || 'cash'
         data.paidAt = new Date()
         data.paidBy = by || null
-        // free up table if assigned
-        if (order.tableCode) {
+      }
+      const updated = await db.order.update({ where: { id }, data, include: { items: true } })
+
+      // Free up table only when no other active orders remain on it.
+      if ((status === 'paid' || status === 'canceled') && order.tableCode) {
+        const otherActive = await db.order.count({
+          where: {
+            id: { not: id },
+            tableCode: order.tableCode,
+            status: { in: ['new', 'notified', 'making', 'done'] },
+          },
+        })
+        if (otherActive === 0) {
           await db.table.updateMany({ where: { code: order.tableCode }, data: { status: 'free' } })
         }
       }
-      const updated = await db.order.update({ where: { id }, data, include: { items: true } })
 
       // SERVER-SIDE BROADCAST for order updates (status change to making/done/paid/canceled).
       // This is the AUTHORITATIVE source of truth — even if the client-side
@@ -182,7 +192,14 @@ export async function POST(req: NextRequest) {
       // fully closed — socket events and polling only work when the tab
       // is open. The push payload includes soundType='cha-ching' so the
       // SW knows to play the Cha-Ching sound (not Ho Ho Ho).
-      if (status === 'done') {
+      if (status === 'done' && order.status !== 'done') {
+        try {
+          await db.notificationLog.create({
+            data: { orderId: id, staffName: updated.assignedTo || null, event: 'done' },
+          })
+        } catch (e) {
+          console.warn('[orders] done log failed:', (e as Error).message)
+        }
         try {
           await sendDoneOrderPush({
             id: updated.id,

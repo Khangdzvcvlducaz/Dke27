@@ -44,7 +44,7 @@ export async function GET(req: NextRequest) {
 
     const orders = await db.order.findMany({
       where,
-      include: { items: true },
+      include: { items: true, notifLogs: { orderBy: { at: 'asc' } } },
       orderBy: { createdAt: 'desc' },
       take: 2000,
     })
@@ -63,10 +63,16 @@ export async function GET(req: NextRequest) {
     }
 
     for (const o of orders) {
+      if (o.status === 'canceled') continue
+
       const createdTs = new Date(o.createdAt).getTime()
       const notifiedTs = o.notifiedAt ? new Date(o.notifiedAt).getTime() : 0
       const updatedTs = new Date(o.updatedAt).getTime()
       const paidTs = o.paidAt ? new Date(o.paidAt).getTime() : 0
+      const acceptedLog = o.notifLogs.find((l) => l.event === 'accepted')
+      const acceptedTs = acceptedLog ? new Date(acceptedLog.at).getTime() : 0
+      const doneLog = o.notifLogs.find((l) => l.event === 'done')
+      const doneTs = doneLog ? new Date(doneLog.at).getTime() : (o.status === 'done' ? updatedTs : 0)
 
       // Created (by)
       if (o.by) {
@@ -76,15 +82,19 @@ export async function GET(req: NextRequest) {
       // Accepted + Completed (assignedTo)
       if (o.assignedTo && (o.status === 'making' || o.status === 'done' || o.status === 'paid')) {
         addPts(o.assignedTo, 15, 'Nhận pha')
-        // Bonus: accepted within 1 minute of notification
-        if (notifiedTs > 0 && updatedTs - notifiedTs < 60000) {
+        // Bonus: accepted within 1 minute of notification/creation
+        const acceptStartTs = notifiedTs || createdTs
+        const acceptEndTs = acceptedTs || (o.status === 'making' ? updatedTs : 0)
+        if (acceptEndTs > 0 && acceptEndTs >= acceptStartTs && acceptEndTs - acceptStartTs < 60000) {
           addPts(o.assignedTo, 5, 'Bonus nhận nhanh')
         }
       }
       if (o.assignedTo && (o.status === 'done' || o.status === 'paid')) {
         addPts(o.assignedTo, 20, 'Xong pha')
-        // Bonus: completed within 5 minutes of acceptance
-        if (updatedTs - createdTs < 5 * 60000) {
+        // Bonus: completed within 5 minutes of acceptance/creation
+        const prepStartTs = acceptedTs || createdTs
+        const prepEndTs = doneTs || (o.status === 'paid' && paidTs > 0 ? paidTs : updatedTs)
+        if (prepEndTs > 0 && prepEndTs >= prepStartTs && prepEndTs - prepStartTs < 5 * 60000) {
           addPts(o.assignedTo, 10, 'Bonus pha nhanh')
         }
       }
@@ -92,13 +102,16 @@ export async function GET(req: NextRequest) {
       // Collected payment (paidBy)
       if (o.paidBy && o.status === 'paid') {
         addPts(o.paidBy, 30, 'Thu tiền')
-        // Bonus: collected within 2 minutes of completion
-        if (updatedTs > 0 && paidTs - updatedTs < 2 * 60000) {
-          addPts(o.paidBy, 5, 'Bonus thu nhanh')
-        }
-        // Penalize: collected after 5 minutes
-        if (updatedTs > 0 && paidTs - updatedTs > 5 * 60000) {
-          addPts(o.paidBy, -5, 'Chậm thu')
+        if (doneTs > 0 && paidTs > 0) {
+          const collectMs = paidTs - doneTs
+          // Bonus: collected within 2 minutes of completion
+          if (collectMs >= 0 && collectMs < 2 * 60000) {
+            addPts(o.paidBy, 5, 'Bonus thu nhanh')
+          }
+          // Penalize: collected after 5 minutes
+          if (collectMs > 5 * 60000) {
+            addPts(o.paidBy, -5, 'Chậm thu')
+          }
         }
       }
     }

@@ -12,6 +12,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Card, CardContent } from '@/components/ui/card'
 import { Search, Mic, ShoppingCart } from 'lucide-react'
 import { VoiceInputButton } from '@/components/voice-input-button'
+import { getSocket } from '@/lib/socket-client'
 
 export interface MenuItemDTO {
   id: string
@@ -32,10 +33,6 @@ export function PosView() {
   const [loading, setLoading] = useState(true)
   const [query, setQuery] = useState('')
 
-  useEffect(() => {
-    void load()
-  }, [])
-
   async function load() {
     setLoading(true)
     try {
@@ -48,6 +45,19 @@ export function PosView() {
       setLoading(false)
     }
   }
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void load()
+    const socket = getSocket('cafe')
+    const onMenuUpdate = () => {
+      void load()
+    }
+    socket.on('menu:update', onMenuUpdate)
+    return () => {
+      socket.off('menu:update', onMenuUpdate)
+    }
+  }, [])
 
   const filtered = items.filter(
     (m) => !query || m.name.toLowerCase().includes(query.toLowerCase())

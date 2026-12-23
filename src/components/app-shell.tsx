@@ -26,7 +26,7 @@ import type { LucideIcon } from 'lucide-react'
 const ORDER_BADGES: Record<string, number> = { kitchen: 0, pay: 0 }
 
 export function AppShell() {
-  const { user, cafeName, adminName, logo, currentView, setCurrentView, logout, cloudOnline } = useCafeStore()
+  const { user, cafeName, adminName, logo, currentView, setCurrentView, logout, cloudOnline, setCafe, setCloudOnline } = useCafeStore()
   const { theme, setTheme } = useTheme()
   const [kitchenCount, setKitchenCount] = useState(0)
   const [payCount, setPayCount] = useState(0)
@@ -37,6 +37,17 @@ export function AppShell() {
   // when both socket 'order:new' AND polling fallback fire for the same order.
   // Each order triggers EXACTLY ONE Cha-Ching — not zero, not multiple.
   const seenOrderIdsRef = useRef<Set<string>>(new Set())
+
+  function markOrderSeen(key: string): boolean {
+    const set = seenOrderIdsRef.current
+    if (set.has(key)) return false
+    set.add(key)
+    if (set.size > 500) {
+      const oldest = set.values().next().value
+      if (oldest) set.delete(oldest)
+    }
+    return true
+  }
 
   /**
    * Cha-Ching sound filter — based on user role AND current view:
@@ -186,16 +197,20 @@ export function AppShell() {
               source.start()
             } catch (e) {}
           }
-        }).catch(() => {})
-        // Also try immediately (some browsers allow start on suspended context
-        // and produce sound when the context is later resumed).
-        try {
-          const source = ctx.createBufferSource()
-          source.buffer = buffer
-          source.connect(ctx.destination)
-          source.start()
-          return
-        } catch (e) {}
+        }).catch(() => {
+          try {
+            const audio = new Audio('/pay-notif.mp3')
+            audio.style.display = 'none'
+            document.body.appendChild(audio)
+            audio.addEventListener('ended', () => {
+              try { document.body.removeChild(audio) } catch (e) {}
+            })
+            void audio.play().catch(() => {
+              try { document.body.removeChild(audio) } catch (e) {}
+            })
+          } catch {}
+        })
+        return
       }
     }
     // Fallback: HTMLAudioElement (may fail with NotAllowedError if no
@@ -227,10 +242,8 @@ export function AppShell() {
       if (isDone && !shouldHearChaChingForDone) return
       if (!isNew && !isDone) return
       // Dedup: each order triggers exactly ONE Cha-Ching per event type.
-      const key = `${o.id}:${o.status}`
-      if (seenOrderIdsRef.current.has(key)) return
-      seenOrderIdsRef.current.add(key)
-      setTimeout(() => { seenOrderIdsRef.current.delete(key) }, 30000)
+      const key = isNew ? `${o.id}:new` : `${o.id}:done`
+      if (!markOrderSeen(key)) return
       playChaChing()
       if (isNew) {
         toast.success(`🔔 Đơn mới ${o.code} — ${o.by || 'Khách'}`)
@@ -240,15 +253,16 @@ export function AppShell() {
     }
     const onNew = (o: any) => handleOrderEvent(o)
     const onUpdate = (o: any) => handleOrderEvent(o)
+    const onConnect = () => {
+      socket.emit('join', 'cafe')
+    }
     socket.on('order:new', onNew)
     socket.on('order:update', onUpdate)
-    socket.on('connect', () => {
-      socket.emit('join', 'cafe')
-    })
+    socket.on('connect', onConnect)
     return () => {
       socket.off('order:new', onNew)
       socket.off('order:update', onUpdate)
-      socket.off('connect')
+      socket.off('connect', onConnect)
     }
   }, [user, shouldHearChaChingForNew, shouldHearChaChingForDone])
 
@@ -274,10 +288,8 @@ export function AppShell() {
         const doneOrders: any[] = d.orders || []
         for (const o of doneOrders) {
           const key = `${o.id}:done`
-          if (seenOrderIdsRef.current.has(key)) continue
+          if (!markOrderSeen(key)) continue
           // New 'done' order detected via polling — play Cha-Ching.
-          seenOrderIdsRef.current.add(key)
-          setTimeout(() => { seenOrderIdsRef.current.delete(key) }, 30000)
           playChaChing()
           toast.success(`💰 Đơn ${o.code} xong — chờ thu tiền ${fmtVND(o.total)}`)
         }
@@ -364,6 +376,22 @@ export function AppShell() {
   useEffect(() => {
     if (!user) return
     const socket = getSocket('cafe')
+    setCloudOnline(socket.connected)
+    const onStatusConnect = () => setCloudOnline(true)
+    const onStatusDisconnect = () => setCloudOnline(false)
+    const onStatusError = () => setCloudOnline(false)
+    const onSettingsUpdate = async () => {
+      try {
+        const r = await fetch('/api/settings')
+        if (!r.ok) return
+        const d = await r.json()
+        setCafe({ name: d.name, adminName: d.adminName, logo: d.logo })
+      } catch {}
+    }
+    socket.on('connect', onStatusConnect)
+    socket.on('disconnect', onStatusDisconnect)
+    socket.on('connect_error', onStatusError)
+    socket.on('settings:update', onSettingsUpdate)
     // refresh badges on connect (initial fetch on mount — standard fetch+setState pattern)
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void refreshBadges()
@@ -375,11 +403,15 @@ export function AppShell() {
     socket.on('order:delete', refresh)
     return () => {
       clearInterval(interval)
+      socket.off('connect', onStatusConnect)
+      socket.off('disconnect', onStatusDisconnect)
+      socket.off('connect_error', onStatusError)
+      socket.off('settings:update', onSettingsUpdate)
       socket.off('order:new', refresh)
       socket.off('order:update', refresh)
       socket.off('order:delete', refresh)
     }
-  }, [user, refreshBadges])
+  }, [user, refreshBadges, setCafe, setCloudOnline])
 
   if (!user) return null
 
@@ -478,7 +510,7 @@ export function AppShell() {
             {activeView === 'pos' && <PosView />}
             {activeView === 'kitchen' && <KitchenView />}
             {activeView === 'pay' && <PayView />}
-            {activeView === 'report' && isAdmin && <ReportView />}
+            {activeView === 'report' && (isAdmin || user.view === 'report') && <ReportView />}
             {activeView === 'leaderboard' && <LeaderboardView />}
             {activeView === 'menu' && isAdmin && <MenuManagerView />}
           </motion.div>

@@ -12,9 +12,9 @@ function dayStr(d = new Date()) {
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json()
-    const { closedBy, note } = body
+    const { closedBy, note, day: requestedDay } = body
     if (!closedBy) return NextResponse.json({ error: 'Thiếu tên người đóng ca' }, { status: 400 })
-    const day = dayStr()
+    const day = typeof requestedDay === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(requestedDay) ? requestedDay : dayStr()
 
     // tính toán
     const paidOrders = await db.order.findMany({

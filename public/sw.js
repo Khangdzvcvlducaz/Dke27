@@ -2,7 +2,7 @@
    Registered from site root (/sw.js) so scope covers the whole app.
    Does NOT cache anything; existing dev server caching is untouched. */
 
-const SW_VERSION = 'dke-v1';
+const SW_VERSION = 'dke-v2';
 
 // Vibration pattern requested by the app — the OS may or may not honor it
 // depending on device settings (DND, silent mode, vibration preference).
@@ -74,14 +74,14 @@ self.addEventListener('push', (event) => {
     tag,
     data,
     // Vibrate — honored only on supported devices (mostly Android Chrome).
-    vibrate: VIBRATE_PATTERN,
+    vibrate: Array.isArray(payload.vibrate) ? payload.vibrate : VIBRATE_PATTERN,
     // Notification is NOT silent: we want sound + vibration when a vibration pattern is requested.
     silent: false,
     // Custom notification sound — best-effort. Chrome currently ignores this
     // field (it plays the OS default), but Safari and other browsers may honor
     // it for installed PWAs.
-    sound: '/notif.mp3',
-    requireInteraction: true, // keep notification visible until staff acts
+    sound: payload.sound || '/notif.mp3',
+    requireInteraction: payload.requireInteraction !== undefined ? Boolean(payload.requireInteraction) : true, // keep notification visible until staff acts
     // badge: small monochrome icon for Android status bar.
     badge: '/icon-192.png',
     icon: '/icon-512.png',
@@ -190,7 +190,7 @@ self.addEventListener('pushsubscriptionchange', (event) => {
     (async () => {
       const clients = await self.clients.matchAll({ type: 'window' });
       for (const c of clients) {
-        c.postMessage({ type: 'pushsubscriptionchange' });
+        c.postMessage({ type: 'push-subscription-change' });
       }
     })()
   );

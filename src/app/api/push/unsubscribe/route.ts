@@ -16,7 +16,15 @@ export async function POST(req: NextRequest) {
     const staffId = body?.staffId
 
     if (endpoint) {
+      const existing = await db.pushSubscription.findUnique({ where: { endpoint } })
+      const ownerStaffId = existing?.staffId || staffId
       await db.pushSubscription.deleteMany({ where: { endpoint } })
+      if (ownerStaffId) {
+        const remaining = await db.pushSubscription.count({ where: { staffId: ownerStaffId } })
+        if (remaining === 0) {
+          await db.staff.updateMany({ where: { id: ownerStaffId }, data: { notifyEnabled: false } })
+        }
+      }
       return NextResponse.json({ ok: true })
     }
 

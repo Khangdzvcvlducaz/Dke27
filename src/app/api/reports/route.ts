@@ -55,7 +55,7 @@ export async function GET(req: NextRequest) {
 
     // đơn chưa thu (active)
     const activeOrders = await db.order.findMany({
-      where: { status: { in: ['new', 'making', 'done'] }, day },
+      where: { status: { in: ['new', 'notified', 'making', 'done'] }, day },
       include: { items: true },
     })
     const activeSum = activeOrders.reduce((s, o) => s + o.total, 0)
@@ -101,10 +101,6 @@ export async function GET(req: NextRequest) {
 
     // avg prep time (new→done)
     let avgPrep = 0
-    let prepN = 0
-    for (const o of activeOrders) {
-      // we only have createdAt — would need timestamps; using placeholder
-    }
     // simpler: get done orders today, compute createdAt -> updatedAt diff
     const doneOrders = await db.order.findMany({ where: { status: { in: ['done', 'paid'] }, day } })
     let totalPrepMs = 0

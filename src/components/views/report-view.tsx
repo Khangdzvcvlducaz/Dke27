@@ -3,7 +3,7 @@
 import { useEffect, useState, useCallback } from 'react'
 import { toast } from 'sonner'
 import { useCafeStore } from '@/store/cafe-store'
-import { fmtVND, fmtDateTime, VIEWIC, VIEWNAME } from '@/lib/format'
+import { fmtVND, fmtDateTime, VIEWIC, VIEWNAME, dayStr } from '@/lib/format'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -14,7 +14,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Switch } from '@/components/ui/switch'
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid, PieChart, Pie, Cell, LineChart, Line, Legend } from 'recharts'
 import { Download, Plus, Trash2, Pencil, Banknote, Landmark, TrendingUp, Coffee, Clock, AlertTriangle, Camera, X } from 'lucide-react'
-import { broadcastStaffUpdate } from '@/lib/socket-client'
+import { broadcastStaffUpdate, getSocket } from '@/lib/socket-client'
 import { StaffSheet } from '@/components/staff-sheet'
 
 interface ReportData {
@@ -52,26 +52,39 @@ export function ReportView() {
   const user = useCafeStore((s) => s.user)
   const [data, setData] = useState<ReportData | null>(null)
   const [loading, setLoading] = useState(true)
-  const [day, setDay] = useState(new Date().toISOString().slice(0, 10))
+  const [day, setDay] = useState(() => dayStr())
 
-  useEffect(() => {
-    void load()
-  }, [day])
-
-  async function load() {
+  const load = useCallback(async () => {
     setLoading(true)
     try {
       const r = await fetch(`/api/reports?day=${day}`)
       const d = await r.json()
+      if (!r.ok || d?.error) throw new Error(d?.error || 'Không tải được báo cáo')
       setData(d)
-    } catch {
-      toast.error('Không tải được báo cáo')
+    } catch (e) {
+      toast.error((e as Error).message || 'Không tải được báo cáo')
     } finally {
       setLoading(false)
     }
-  }
+  }, [day])
 
-  if (loading || !data) {
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void load()
+  }, [load])
+
+  useEffect(() => {
+    const onRefresh = () => { void load() }
+    window.addEventListener('report-refresh', onRefresh)
+    const socket = getSocket('cafe')
+    socket.on('staff:update', onRefresh)
+    return () => {
+      window.removeEventListener('report-refresh', onRefresh)
+      socket.off('staff:update', onRefresh)
+    }
+  }, [load])
+
+  if (loading) {
     return (
       <div className="space-y-4">
         <Skeleton className="h-8 w-48" />
@@ -80,6 +93,17 @@ export function ReportView() {
         </div>
         <Skeleton className="h-64 rounded-2xl" />
       </div>
+    )
+  }
+
+  if (!data) {
+    return (
+      <Card>
+        <CardContent className="py-12 text-center space-y-3">
+          <div className="text-sm text-muted-foreground">Không tải được dữ liệu báo cáo.</div>
+          <Button variant="outline" size="sm" onClick={() => void load()}>Thử lại</Button>
+        </CardContent>
+      </Card>
     )
   }
 
@@ -95,7 +119,7 @@ export function ReportView() {
       const r = await fetch('/api/shift', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ closedBy: user?.name, note: '' }),
+        body: JSON.stringify({ closedBy: user?.name, note: '', day }),
       })
       const d = await r.json()
       if (!r.ok) throw new Error(d.error)
@@ -364,7 +388,7 @@ function MembersSection({ data }: { data: ReportData }) {
                   <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { setEditing(m.name); setSheetOpen(true) }}>
                     <Pencil className="size-3" /> Sửa
                   </Button>
-                  <Button size="sm" variant="outline" className="h-7 text-xs text-primary border-primary" onClick={() => deleteMember(m.id, m.name)}>
+                  <Button size="sm" variant="outline" className="h-7 text-xs text-primary border-primary" onClick={() => m.id && deleteMember(m.id, m.name)}>
                     <Trash2 className="size-3" />
                   </Button>
                 </div>
@@ -430,7 +454,15 @@ function OnShiftStaffSection() {
   useEffect(() => {
     void load()
     const t = setInterval(load, 15000)
-    return () => clearInterval(t)
+    const onRefresh = () => { void load() }
+    window.addEventListener('report-refresh', onRefresh)
+    const socket = getSocket('cafe')
+    socket.on('staff:update', onRefresh)
+    return () => {
+      clearInterval(t)
+      window.removeEventListener('report-refresh', onRefresh)
+      socket.off('staff:update', onRefresh)
+    }
   }, [])
 
   async function load() {

@@ -114,17 +114,18 @@ export function KitchenView() {
     // Re-join room on reconnect — if the socket disconnects (network drop,
     // tab sleep, mini-service restart) and auto-reconnects, it must re-join
     // the 'cafe' room or it won't receive broadcasts.
-    socket.on('connect', () => {
+    const onConnect = () => {
       socket.emit('join', 'cafe')
       // Also refetch orders on reconnect — we might have missed events
       // during the disconnect window.
       void load()
-    })
+    }
+    socket.on('connect', onConnect)
     return () => {
       socket.off('order:new', onNew)
       socket.off('order:update', onUpdate)
       socket.off('order:delete', onDelete)
-      socket.off('connect')
+      socket.off('connect', onConnect)
     }
   }, [user])
 

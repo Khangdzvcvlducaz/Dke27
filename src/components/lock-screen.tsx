@@ -33,10 +33,6 @@ export function LockScreen() {
   const [loginPin, setLoginPin] = useState('')
   const [loading, setLoading] = useState(false)
 
-  useEffect(() => {
-    void loadStatus()
-  }, [])
-
   async function loadStatus() {
     try {
       const r = await fetch('/api/auth')
@@ -52,19 +48,47 @@ export function LockScreen() {
         setLogo(sd.logo)
         setCafe({ logo: sd.logo })
       } catch {}
-      // try connect to realtime
-      try {
-        getSocket('cafe')
-        setCloudOnline(true)
-        setCloudOk(true)
-      } catch {
-        setCloudOnline(false)
-        setCloudOk(false)
-      }
     } catch (e) {
       toast.error('Không tải được dữ liệu quán')
     }
   }
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void loadStatus()
+  }, [])
+
+  useEffect(() => {
+    let active = true
+    const socket = getSocket('cafe')
+    queueMicrotask(() => {
+      if (active) {
+        setCloudOk(socket.connected)
+        setCloudOnline(socket.connected)
+      }
+    })
+    const onConnect = () => {
+      setCloudOk(true)
+      setCloudOnline(true)
+    }
+    const onDisconnect = () => {
+      setCloudOk(false)
+      setCloudOnline(false)
+    }
+    const onConnectError = () => {
+      setCloudOk(false)
+      setCloudOnline(false)
+    }
+    socket.on('connect', onConnect)
+    socket.on('disconnect', onDisconnect)
+    socket.on('connect_error', onConnectError)
+    return () => {
+      active = false
+      socket.off('connect', onConnect)
+      socket.off('disconnect', onDisconnect)
+      socket.off('connect_error', onConnectError)
+    }
+  }, [setCloudOnline])
 
   async function handleCreate() {
     if (!adminName.trim()) return toast.error('Nhập tên Admin')
