@@ -185,10 +185,8 @@ function MenuManager() {
 function TablesManager() {
   const [tables, setTables] = useState<{ id: string; code: string; seats: number; status: string }[]>([])
   const [newCode, setNewCode] = useState('')
-
-  useEffect(() => {
-    void load()
-  }, [])
+  const [search, setSearch] = useState('')
+  const [filter, setFilter] = useState<'all' | 'occupied' | 'free'>('all')
 
   async function load() {
     try {
@@ -197,6 +195,11 @@ function TablesManager() {
       setTables(d.tables || [])
     } catch {}
   }
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void load()
+  }, [])
 
   async function add() {
     if (!newCode) return toast.error('Nhập mã bàn')
@@ -211,6 +214,22 @@ function TablesManager() {
       setNewCode('')
       await load()
       toast.success(`Đã thêm ${d.table.code}`)
+    } catch (e) {
+      toast.error((e as Error).message)
+    }
+  }
+
+  async function seed40() {
+    try {
+      const r = await fetch('/api/tables', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'seedRange', count: 40 }),
+      })
+      const d = await r.json()
+      if (!r.ok) throw new Error(d.error)
+      await load()
+      toast.success(d.created > 0 ? `Đã tạo thêm ${d.created} bàn (đủ 40 bàn)` : 'Đã có đủ 40 bàn')
     } catch (e) {
       toast.error((e as Error).message)
     }
@@ -251,29 +270,76 @@ function TablesManager() {
     toast.success('Đã reset tất cả bàn')
   }
 
+  const occupiedCount = tables.filter((t) => t.status === 'occupied').length
+  const freeCount = tables.length - occupiedCount
+  const filteredTables = tables.filter((t) => {
+    if (filter === 'occupied' && t.status !== 'occupied') return false
+    if (filter === 'free' && t.status === 'occupied') return false
+    if (search.trim() && !t.code.toLowerCase().includes(search.trim().toLowerCase())) return false
+    return true
+  })
+
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="text-base flex items-center justify-between">
-          <span className="flex items-center gap-2"><Table2 className="size-4" /> Quản lý bàn</span>
-          <Button size="sm" variant="outline" onClick={resetAll}>Reset tất cả</Button>
+        <CardTitle className="text-base flex items-center justify-between gap-2 flex-wrap">
+          <span className="flex items-center gap-2">
+            <Table2 className="size-4" /> Quản lý bàn ({tables.length})
+          </span>
+          <div className="flex gap-1.5">
+            {tables.length < 40 && (
+              <Button size="sm" variant="outline" onClick={seed40}>Tạo đủ 40 bàn</Button>
+            )}
+            <Button size="sm" variant="outline" onClick={resetAll}>Reset tất cả</Button>
+          </div>
         </CardTitle>
       </CardHeader>
-      <CardContent>
-        <div className="flex gap-2 mb-3">
-          <Input value={newCode} onChange={(e) => setNewCode(e.target.value)} placeholder="VD: Bàn 7" className="flex-1" />
+      <CardContent className="space-y-3">
+        <div className="flex gap-2 flex-wrap">
+          <Input value={newCode} onChange={(e) => setNewCode(e.target.value)} placeholder="VD: Bàn 41" className="flex-1 min-w-[140px]" />
           <Button onClick={add} className="btn-push"><Plus className="size-4 mr-1" /> Thêm</Button>
         </div>
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
-          {tables.map((t) => (
-            <div key={t.id} className={`border rounded-xl p-2 text-center ${t.status === 'occupied' ? 'border-primary bg-accent/40' : 'border-border bg-card'}`}>
-              <div className="font-semibold text-sm" style={{ fontFamily: 'var(--font-oswald)' }}>{t.code}</div>
-              <div className="text-xs text-muted-foreground mb-1.5">{t.seats} chỗ · {t.status === 'free' ? 'Trống' : 'Có khách'}</div>
+
+        <div className="flex items-center gap-2 flex-wrap">
+          <Input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Tìm bàn (VD: 12, 37)..."
+            className="h-8 w-44 text-xs"
+          />
+          <button
+            type="button"
+            onClick={() => setFilter('all')}
+            className={`px-2.5 py-1 rounded-full text-xs font-semibold border ${filter === 'all' ? 'bg-primary text-primary-foreground border-primary' : 'border-border bg-card text-muted-foreground'}`}
+          >
+            Tất cả ({tables.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setFilter('occupied')}
+            className={`px-2.5 py-1 rounded-full text-xs font-semibold border ${filter === 'occupied' ? 'bg-amber-500 text-white border-amber-500' : 'border-border bg-card text-muted-foreground'}`}
+          >
+            Đang ngồi ({occupiedCount})
+          </button>
+          <button
+            type="button"
+            onClick={() => setFilter('free')}
+            className={`px-2.5 py-1 rounded-full text-xs font-semibold border ${filter === 'free' ? 'bg-emerald-600 text-white border-emerald-600' : 'border-border bg-card text-muted-foreground'}`}
+          >
+            Trống ({freeCount})
+          </button>
+        </div>
+
+        <div className="grid grid-cols-3 sm:grid-cols-5 md:grid-cols-8 gap-2 max-h-96 overflow-y-auto scroll-coffee pr-1">
+          {filteredTables.map((t) => (
+            <div key={t.id} className={`border rounded-xl p-2 text-center ${t.status === 'occupied' ? 'border-amber-400 bg-amber-50/60 dark:bg-amber-950/30' : 'border-border bg-card'}`}>
+              <div className="font-semibold text-sm truncate" style={{ fontFamily: 'var(--font-oswald)' }}>{t.code}</div>
+              <div className="text-[11px] text-muted-foreground mb-1.5">{t.status === 'free' ? 'Trống' : 'Có khách'}</div>
               <div className="flex gap-1">
-                <Button size="sm" variant="outline" className="h-7 flex-1 text-xs" onClick={() => toggleStatus(t)}>
+                <Button size="sm" variant="outline" className="h-7 flex-1 text-[11px] px-1" onClick={() => toggleStatus(t)}>
                   {t.status === 'free' ? 'Đặt' : 'Trống'}
                 </Button>
-                <Button size="sm" variant="outline" className="h-7 w-7 text-primary border-primary p-0" onClick={() => remove(t.id)}>
+                <Button size="sm" variant="outline" className="h-7 w-7 text-primary border-primary p-0 shrink-0" onClick={() => remove(t.id)}>
                   <Trash2 className="size-3" />
                 </Button>
               </div>

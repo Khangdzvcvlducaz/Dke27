@@ -40,7 +40,16 @@ async function main() {
       update: {},
     })
   }
-  console.log(`[seed] ${staff.length} staff members ready`)
+  const TABLE_COUNT = 40
+  for (let i = 1; i <= TABLE_COUNT; i++) {
+    const code = `Bàn ${i}`
+    await db.table.upsert({
+      where: { code },
+      create: { code, seats: 4, status: 'free', sortOrder: i - 1 },
+      update: {},
+    })
+  }
+  console.log(`[seed] ${staff.length} staff members & ${TABLE_COUNT} tables ready`)
 }
 
 main().catch(() => process.exit(1)).finally(() => db.$disconnect())

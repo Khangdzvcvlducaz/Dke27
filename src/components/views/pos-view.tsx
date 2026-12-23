@@ -9,8 +9,9 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent } from '@/components/ui/card'
-import { Search, ShoppingCart, Home, ShoppingBag, Minus, Table2 } from 'lucide-react'
+import { Search, ShoppingCart, Home, ShoppingBag, Minus, Table2, X } from 'lucide-react'
 import { VoiceInputButton } from '@/components/voice-input-button'
+import { TablePickerSheet } from '@/components/table-picker-sheet'
 import { getSocket } from '@/lib/socket-client'
 
 export interface MenuItemDTO {
@@ -43,6 +44,9 @@ export function PosView() {
   const [tables, setTables] = useState<TableDTO[]>([])
   const [loading, setLoading] = useState(true)
   const [query, setQuery] = useState('')
+  const [tablePickerOpen, setTablePickerOpen] = useState(false)
+  const [quickTableInput, setQuickTableInput] = useState('')
+  const [quickTableFocused, setQuickTableFocused] = useState(false)
 
   async function load() {
     setLoading(true)
@@ -143,67 +147,107 @@ export function PosView() {
         <VoiceInputButton onTranscript={onVoiceTranscript} />
       </div>
 
-      {/* Quick order type & table selector — occupied tables remain selectable for add-on orders */}
-      <div className="space-y-2">
-        <div className="flex items-center gap-2">
-          <Button
-            type="button"
-            size="sm"
-            variant={cartType === 'stay' ? 'default' : 'outline'}
-            onClick={() => setCartType('stay')}
-            className="h-8 gap-1.5"
-          >
-            <Home className="size-3.5" /> Tại chỗ
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant={cartType === 'take' ? 'default' : 'outline'}
-            onClick={() => {
-              setCartType('take')
-              setCartTable(null)
-            }}
-            className="h-8 gap-1.5"
-          >
-            <ShoppingBag className="size-3.5" /> Mang đi
-          </Button>
-        </div>
+      {/* Quick order type & 40-table fast selector */}
+      <div className="flex items-center gap-2 flex-wrap">
+        <Button
+          type="button"
+          size="sm"
+          variant={cartType === 'stay' ? 'default' : 'outline'}
+          onClick={() => setCartType('stay')}
+          className="h-8 gap-1.5"
+        >
+          <Home className="size-3.5" /> Tại chỗ
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant={cartType === 'take' ? 'default' : 'outline'}
+          onClick={() => {
+            setCartType('take')
+            setCartTable(null)
+            setQuickTableInput('')
+          }}
+          className="h-8 gap-1.5"
+        >
+          <ShoppingBag className="size-3.5" /> Mang đi
+        </Button>
+
         {cartType === 'stay' && tables.length > 0 && (
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scroll-coffee">
-            <button
+          <>
+            <Button
               type="button"
-              onClick={() => setCartTable(null)}
-              className={`shrink-0 px-2.5 py-1 rounded-full text-xs border font-medium flex items-center gap-1 ${
-                !cartTableCode ? 'bg-primary text-primary-foreground border-primary' : 'border-border bg-card text-muted-foreground'
+              size="sm"
+              variant={cartTableCode ? 'default' : 'outline'}
+              onClick={() => {
+                void loadTables()
+                setTablePickerOpen(true)
+              }}
+              className={`h-8 gap-1.5 ${
+                cartTableCode
+                  ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                  : 'border-primary/50 text-foreground'
               }`}
             >
-              <Table2 className="size-3" /> Không bàn
-            </button>
-            {tables.map((t) => {
-              const selected = cartTableCode === t.code
-              const occupied = t.status === 'occupied'
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => setCartTable(selected ? null : t.code)}
-                  className={`shrink-0 px-2.5 py-1 rounded-full text-xs border font-medium flex items-center gap-1.5 ${
-                    selected
-                      ? 'bg-primary text-primary-foreground border-primary'
-                      : occupied
-                      ? 'border-amber-400 bg-amber-50/70 dark:bg-amber-950/30 text-foreground'
-                      : 'border-border bg-card text-foreground'
-                  }`}
-                  title={occupied ? `${t.code} đang có khách — bấm để gọi thêm món` : t.code}
-                >
-                  {occupied && <span className={`size-2 rounded-full ${selected ? 'bg-amber-300' : 'bg-amber-500'}`} />}
-                  {t.code}
-                </button>
-              )
-            })}
-          </div>
+              <Table2 className="size-3.5" />
+              {cartTableCode ? cartTableCode : `Chọn bàn (${tables.length})`}
+            </Button>
+            {cartTableCode && (
+              <button
+                type="button"
+                aria-label="Bỏ chọn bàn"
+                onClick={() => {
+                  setCartTable(null)
+                  setQuickTableInput('')
+                }}
+                className="size-7 rounded-full border border-border bg-card flex items-center justify-center text-muted-foreground hover:text-foreground"
+              >
+                <X className="size-3.5" />
+              </button>
+            )}
+            <Input
+              value={
+                quickTableFocused
+                  ? quickTableInput
+                  : (cartTableCode?.match(/^Bàn\s+(\d+)$/i)?.[1] ?? '')
+              }
+              onFocus={() => {
+                const m = cartTableCode ? /^Bàn\s+(\d+)$/i.exec(cartTableCode) : null
+                setQuickTableInput(m ? m[1] : '')
+                setQuickTableFocused(true)
+              }}
+              onBlur={() => setQuickTableFocused(false)}
+              onChange={(e) => {
+                const digits = e.target.value.replace(/\D/g, '').slice(0, 3)
+                setQuickTableInput(digits)
+                if (!digits) {
+                  setCartTable(null)
+                  return
+                }
+                const exact = tables.find(
+                  (t) => t.code.toLowerCase() === `bàn ${digits}` || t.code === digits
+                )
+                if (exact) setCartTable(exact.code)
+              }}
+              inputMode="numeric"
+              placeholder="# bàn..."
+              aria-label="Nhập nhanh số bàn"
+              className="h-8 w-20 text-xs px-2.5"
+            />
+          </>
         )}
       </div>
+
+      <TablePickerSheet
+        open={tablePickerOpen}
+        onOpenChange={setTablePickerOpen}
+        tables={tables}
+        selectedCode={cartTableCode}
+        onSelect={(code) => {
+          setCartTable(code)
+          const m = code ? /^Bàn\s+(\d+)$/i.exec(code) : null
+          setQuickTableInput(m ? m[1] : '')
+        }}
+      />
 
       {loading ? (
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">

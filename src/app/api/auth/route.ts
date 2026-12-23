@@ -111,8 +111,8 @@ async function seedMenu() {
   await db.menuItem.createMany({
     data: items.map((m, i) => ({ ...m, sortOrder: i })),
   })
-  // seed tables
-  const tables = ['Bàn 1', 'Bàn 2', 'Bàn 3', 'Bàn 4', 'Bàn 5', 'Bàn 6']
+  // seed 40 tables
+  const tables = Array.from({ length: 40 }, (_, i) => `Bàn ${i + 1}`)
   await db.table.createMany({
     data: tables.map((code, i) => ({ code, seats: 4, sortOrder: i })),
   })

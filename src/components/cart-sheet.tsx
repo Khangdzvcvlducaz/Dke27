@@ -8,7 +8,8 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetFooter } from '@/components/ui/sheet'
-import { Trash2, Plus, Minus, Home, ShoppingBag, Table2, Split, Loader2 } from 'lucide-react'
+import { Trash2, Plus, Minus, Home, ShoppingBag, Table2, Split, Loader2, X } from 'lucide-react'
+import { TablePickerSheet } from '@/components/table-picker-sheet'
 
 export function CartSheet() {
   const cart = useCafeStore((s) => s.cart)
@@ -29,6 +30,7 @@ export function CartSheet() {
   const submittingOrder = useCafeStore((s) => s.submittingOrder)
 
   const [tables, setTables] = useState<{ id: string; code: string; status: string }[]>([])
+  const [tablePickerOpen, setTablePickerOpen] = useState(false)
 
   async function loadTables() {
     try {
@@ -97,37 +99,52 @@ export function CartSheet() {
 
           {cartType === 'stay' && tables.length > 0 && (
             <div>
-              <Label>Bàn</Label>
-              <div className="flex flex-wrap gap-2">
-                <button
-                  onClick={() => setCartTable(null)}
-                  className={`px-3 py-1.5 rounded-full text-xs border ${!cartTableCode ? 'bg-primary text-primary-foreground border-primary' : 'border-border bg-card'}`}
+              <Label>Bàn ({tables.length} bàn)</Label>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant={cartTableCode ? 'default' : 'outline'}
+                  onClick={() => {
+                    void loadTables()
+                    setTablePickerOpen(true)
+                  }}
+                  className="flex-1 justify-between h-10"
                 >
-                  <Table2 className="size-3 mr-1 inline" /> Chọn bàn
-                </button>
-                {tables.map((t) => {
-                  const selected = cartTableCode === t.code
-                  const occupied = t.status === 'occupied'
-                  return (
-                    <button
-                      key={t.id}
-                      type="button"
-                      onClick={() => setCartTable(t.code)}
-                      className={`px-3 py-1.5 rounded-full text-xs border flex items-center gap-1.5 ${
-                        selected
-                          ? 'bg-primary text-primary-foreground border-primary'
-                          : occupied
-                          ? 'border-amber-400 bg-amber-50/70 dark:bg-amber-950/30 text-foreground'
-                          : 'border-border bg-card'
-                      }`}
-                    >
-                      {occupied && <span className={`size-2 rounded-full ${selected ? 'bg-amber-300' : 'bg-amber-500'}`} />}
-                      <span>{t.code}</span>
-                      {occupied && <span className={`text-[10px] ${selected ? 'text-primary-foreground/85' : 'text-muted-foreground'}`}>Đang ngồi</span>}
-                    </button>
-                  )
-                })}
+                  <span className="flex items-center gap-2">
+                    <Table2 className="size-4" />
+                    {cartTableCode ? (
+                      <>
+                        <b>{cartTableCode}</b>
+                        {tables.find((t) => t.code === cartTableCode)?.status === 'occupied' && (
+                          <span className="text-[11px] bg-amber-400/25 px-1.5 py-0.5 rounded-full">Đang ngồi</span>
+                        )}
+                      </>
+                    ) : (
+                      'Chạm để chọn bàn (1–40)...'
+                    )}
+                  </span>
+                  <span className="text-xs opacity-75">Đổi bàn</span>
+                </Button>
+                {cartTableCode && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="icon"
+                    className="h-10 w-10 shrink-0"
+                    onClick={() => setCartTable(null)}
+                    aria-label="Bỏ chọn bàn"
+                  >
+                    <X className="size-4" />
+                  </Button>
+                )}
               </div>
+              <TablePickerSheet
+                open={tablePickerOpen}
+                onOpenChange={setTablePickerOpen}
+                tables={tables}
+                selectedCode={cartTableCode}
+                onSelect={setCartTable}
+              />
             </div>
           )}
 

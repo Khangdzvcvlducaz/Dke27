@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { db } from '@/lib/db'
+import { db, ensureDbReady } from '@/lib/db'
 
 export const runtime = 'nodejs'
 
 export async function GET() {
   try {
+    await ensureDbReady()
     const tables = await db.table.findMany({ orderBy: { sortOrder: 'asc' } })
     return NextResponse.json({ tables })
   } catch (e) {
@@ -14,17 +15,36 @@ export async function GET() {
 
 export async function POST(req: NextRequest) {
   try {
+    await ensureDbReady()
     const body = await req.json()
     const { action } = body
 
     if (action === 'add') {
       const { code, seats } = body
-      if (!code) return NextResponse.json({ error: 'Thiếu mã bàn' }, { status: 400 })
-      const maxSort = await db.table.count()
+      const trimmed = typeof code === 'string' ? code.trim() : ''
+      if (!trimmed) return NextResponse.json({ error: 'Thiếu mã bàn' }, { status: 400 })
+      const maxSort = await db.table.aggregate({ _max: { sortOrder: true } }).catch(() => ({ _max: { sortOrder: -1 } }))
       const t = await db.table.create({
-        data: { code, seats: seats || 4, sortOrder: maxSort },
+        data: { code: trimmed, seats: seats || 4, sortOrder: (maxSort._max.sortOrder ?? -1) + 1 },
       })
       return NextResponse.json({ ok: true, table: t })
+    }
+
+    if (action === 'seedRange') {
+      const rawCount = Number(body?.count) || 40
+      const count = Math.max(1, Math.min(200, Math.floor(rawCount)))
+      let created = 0
+      for (let i = 1; i <= count; i++) {
+        const code = `Bàn ${i}`
+        const exists = await db.table.findUnique({ where: { code }, select: { id: true } })
+        if (!exists) {
+          await db.table.create({
+            data: { code, seats: 4, status: 'free', sortOrder: i - 1 },
+          })
+          created++
+        }
+      }
+      return NextResponse.json({ ok: true, created, totalTarget: count })
     }
 
     if (action === 'update') {

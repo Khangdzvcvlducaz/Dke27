@@ -1,5 +1,11 @@
 #!/bin/sh
-echo "=== seed staff ==="
+mkdir -p /app/db
+if [ ! -f /app/db/custom.db ] && [ -f /app/db-template/custom.db ]; then
+  echo "=== init empty persistent disk from template DB ==="
+  cp /app/db-template/custom.db /app/db/custom.db
+fi
+
+echo "=== seed staff & 40 tables ==="
 node seed.js 2>&1 || echo "seed warning"
 
 export PORT=${PORT:-3000}
