@@ -44,7 +44,17 @@ export async function GET(req: NextRequest) {
 
     const orders = await db.order.findMany({
       where,
-      include: { items: true, notifLogs: { orderBy: { at: 'asc' } } },
+      select: {
+        status: true,
+        by: true,
+        assignedTo: true,
+        paidBy: true,
+        createdAt: true,
+        notifiedAt: true,
+        updatedAt: true,
+        paidAt: true,
+        notifLogs: { select: { event: true, at: true }, orderBy: { at: 'asc' } },
+      },
       orderBy: { createdAt: 'desc' },
       take: 2000,
     })
@@ -116,9 +126,9 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    // Get staff names + roles + avatars for display
-    const staff = await db.staff.findMany()
-    const cafe = await db.cafe.findUnique({ where: { id: 'default' } })
+    // Get staff names + roles + avatars for display (skip pinHash & 448KB Cafe logo)
+    const staff = await db.staff.findMany({ select: { name: true, view: true, avatar: true } })
+    const cafe = await db.cafe.findUnique({ where: { id: 'default' }, select: { adminName: true } })
     const staffMap = new Map<string, { role: string; view: string; avatar: string | null }>()
     staff.forEach((s) => staffMap.set(s.name, { role: 'staff', view: s.view, avatar: s.avatar }))
     if (cafe?.adminName) staffMap.set(cafe.adminName, { role: 'admin', view: 'admin', avatar: null })

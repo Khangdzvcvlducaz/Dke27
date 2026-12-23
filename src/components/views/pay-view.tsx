@@ -113,9 +113,14 @@ export function PayView() {
       if (!r.ok) {
         throw new Error(d.error)
       }
-      broadcastOrderUpdate('cafe', d.order)
-      setOrders((list) => list.filter((x) => x.id !== id))
-      toast.success(`💰 ${user?.name} đã thu ${fmtVND(d.order.total)} (${method === 'cash' ? 'tiền mặt' : 'chuyển khoản'})`)
+      if (d.alreadyPaid) {
+        setOrders((list) => list.filter((x) => x.id !== id))
+        toast.info(`${d.order.code} đã được ${d.order.paidBy || 'người khác'} thu trước đó`)
+      } else {
+        broadcastOrderUpdate('cafe', d.order)
+        setOrders((list) => list.filter((x) => x.id !== id))
+        toast.success(`💰 ${user?.name} đã thu ${fmtVND(d.order.total)} (${method === 'cash' ? 'tiền mặt' : 'chuyển khoản'})`)
+      }
     } catch (e) {
       toast.error((e as Error).message)
     } finally {

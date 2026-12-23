@@ -286,7 +286,7 @@ export function AppShell() {
       if (!active || donePollInFlightRef.current) return
       donePollInFlightRef.current = true
       try {
-        const r = await fetch('/api/orders?status=done&sort=asc')
+        const r = await fetch('/api/orders?status=done&sort=asc&summary=1')
         const d = await r.json()
         if (!active) return
         const doneOrders: any[] = d.orders || []
@@ -367,17 +367,11 @@ export function AppShell() {
     if (badgesInFlightRef.current) return
     badgesInFlightRef.current = true
     try {
-      const r = await fetch('/api/orders?status=new,notified,done')
+      const r = await fetch('/api/orders/counts')
+      if (!r.ok) return
       const d = await r.json()
-      const list: { status: string }[] = d.orders || []
-      let waiting = 0
-      let ready = 0
-      for (const o of list) {
-        if (o.status === 'new' || o.status === 'notified') waiting++
-        else if (o.status === 'done') ready++
-      }
-      setKitchenCount(waiting)
-      setPayCount(ready)
+      setKitchenCount(d.waiting || 0)
+      setPayCount(d.ready || 0)
     } catch {} finally {
       badgesInFlightRef.current = false
     }

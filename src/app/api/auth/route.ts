@@ -7,7 +7,10 @@ export const runtime = 'nodejs'
 // GET — kiểm tra trạng thái khởi tạo (có admin chưa?)
 export async function GET() {
   try {
-    const cafe = await db.cafe.findUnique({ where: { id: 'default' } })
+    const cafe = await db.cafe.findUnique({
+      where: { id: 'default' },
+      select: { name: true, adminName: true, pinHash: true },
+    })
     const staffCount = await db.staff.count()
     const menuCount = await db.menuItem.count()
     return NextResponse.json({
@@ -33,11 +36,11 @@ export async function POST(req: NextRequest) {
       if (!adminName || !/^\d{4}$/.test(pin || '')) {
         return NextResponse.json({ error: 'Thiếu tên admin hoặc PIN 4 số' }, { status: 400 })
       }
-      const existing = await db.cafe.findUnique({ where: { id: 'default' } })
+      const existing = await db.cafe.findUnique({ where: { id: 'default' }, select: { pinHash: true } })
       if (existing?.pinHash) {
         return NextResponse.json({ error: 'Nhóm đã được tạo. Hãy đăng nhập.' }, { status: 400 })
       }
-      const pinHash = bcrypt.hashSync(pin, 10)
+      const pinHash = await bcrypt.hash(pin, 10)
       await db.cafe.upsert({
         where: { id: 'default' },
         update: { name: cafeName || 'Đông Không Em?', adminName, pinHash },
@@ -55,24 +58,29 @@ export async function POST(req: NextRequest) {
       if (!name || !/^\d{4}$/.test(pin || '')) {
         return NextResponse.json({ error: 'Thiếu tên hoặc PIN 4 số' }, { status: 400 })
       }
-      const cafe = await db.cafe.findUnique({ where: { id: 'default' } })
+      const cafe = await db.cafe.findUnique({
+        where: { id: 'default' },
+        select: { adminName: true, pinHash: true },
+      })
       if (!cafe?.pinHash) {
         return NextResponse.json({ error: 'Chưa có nhóm nào được tạo.' }, { status: 400 })
       }
       // check admin
       if (name.toLowerCase() === cafe.adminName.toLowerCase()) {
-        if (!bcrypt.compareSync(pin, cafe.pinHash)) {
+        if (!(await bcrypt.compare(pin, cafe.pinHash))) {
           return NextResponse.json({ error: 'Sai mã PIN Admin' }, { status: 401 })
         }
         await logSession(cafe.adminName, 'in')
         return NextResponse.json({ ok: true, role: 'admin', name: cafe.adminName, view: null })
       }
-      // check staff (SQLite is case-sensitive by default; we fetch and compare lowercase)
-      const allStaff = await db.staff.findMany()
+      // check staff (SQLite is case-sensitive by default; we fetch minimal columns and compare lowercase)
+      const allStaff = await db.staff.findMany({
+        select: { id: true, name: true, pinHash: true, view: true },
+      })
       const staff = allStaff.find((s) => s.name.toLowerCase() === name.toLowerCase())
       if (!staff) return NextResponse.json({ error: 'Không thấy nhân viên — nhờ Admin thêm' }, { status: 401 })
       if (!staff.pinHash) return NextResponse.json({ error: 'Tài khoản chưa có mã' }, { status: 401 })
-      if (!bcrypt.compareSync(pin, staff.pinHash)) return NextResponse.json({ error: 'Sai mã PIN' }, { status: 401 })
+      if (!(await bcrypt.compare(pin, staff.pinHash))) return NextResponse.json({ error: 'Sai mã PIN' }, { status: 401 })
       if (!staff.view) return NextResponse.json({ error: 'Chưa được phân mục' }, { status: 401 })
       await db.staff.update({ where: { id: staff.id }, data: { lastLogin: new Date(), loginCount: { increment: 1 } } })
       await logSession(staff.name, 'in')

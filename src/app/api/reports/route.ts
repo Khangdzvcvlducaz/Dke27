@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { db } from '@/lib/db'
+import { db, ensureDbReady } from '@/lib/db'
 
 export const runtime = 'nodejs'
 
@@ -11,14 +11,27 @@ function dayStr(d = new Date()) {
 // GET — báo cáo hôm nay (hoặc theo ngày)
 export async function GET(req: NextRequest) {
   try {
+    await ensureDbReady()
     const url = new URL(req.url)
     const day = url.searchParams.get('day') || dayStr()
-    const range = url.searchParams.get('range') // 7d, 30d
 
-    // hôm nay
+    // Bound paidOrders query to a safe padded window covering requested day + last 7 days
+    const now = new Date()
+    const sevenDaysAgo = new Date(now)
+    sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7)
+    const reqDate = /^\d{4}-\d{2}-\d{2}$/.test(day) ? new Date(`${day}T00:00:00`) : now
+    const windowStart = new Date(Math.min(sevenDaysAgo.getTime(), reqDate.getTime()) - 24 * 60 * 60 * 1000)
+    const windowEnd = new Date(Math.max(now.getTime(), reqDate.getTime()) + 48 * 60 * 60 * 1000)
+
     const paidOrders = await db.order.findMany({
-      where: { status: 'paid', paidAt: { not: null } },
-      include: { items: true },
+      where: { status: 'paid', paidAt: { gte: windowStart, lte: windowEnd } },
+      select: {
+        total: true,
+        payMethod: true,
+        paidAt: true,
+        paidBy: true,
+        items: { select: { icon: true, name: true, qty: true, price: true } },
+      },
     })
     const todaysPaid = paidOrders.filter((o) => {
       if (!o.paidAt) return false
@@ -53,10 +66,10 @@ export async function GET(req: NextRequest) {
       .slice(0, 8)
       .map(([k, v]) => ({ name: k, ...v }))
 
-    // đơn chưa thu (active)
+    // đơn chưa thu (active) — only total/count needed (no items join)
     const activeOrders = await db.order.findMany({
       where: { status: { in: ['new', 'notified', 'making', 'done'] }, day },
-      include: { items: true },
+      select: { total: true },
     })
     const activeSum = activeOrders.reduce((s, o) => s + o.total, 0)
 
@@ -78,9 +91,24 @@ export async function GET(req: NextRequest) {
       })
     }
 
-    // staff list
-    const staff = await db.staff.findMany({ orderBy: { name: 'asc' } })
-    const cafe = await db.cafe.findUnique({ where: { id: 'default' } })
+    // staff list (never pull avatar or Cafe logo/qrCode blobs)
+    const staff = await db.staff.findMany({
+      orderBy: { name: 'asc' },
+      select: {
+        id: true,
+        name: true,
+        view: true,
+        pinHash: true,
+        onShift: true,
+        notifyEnabled: true,
+        lastLogin: true,
+        loginCount: true,
+      },
+    })
+    const cafe = await db.cafe.findUnique({
+      where: { id: 'default' },
+      select: { adminName: true, pinHash: true },
+    })
     const sessions = await db.session.findMany({ orderBy: { at: 'desc' }, take: 20 })
 
     const members = [
@@ -101,8 +129,10 @@ export async function GET(req: NextRequest) {
 
     // avg prep time (new→done)
     let avgPrep = 0
-    // simpler: get done orders today, compute createdAt -> updatedAt diff
-    const doneOrders = await db.order.findMany({ where: { status: { in: ['done', 'paid'] }, day } })
+    const doneOrders = await db.order.findMany({
+      where: { status: { in: ['done', 'paid'] }, day },
+      select: { createdAt: true, updatedAt: true },
+    })
     let totalPrepMs = 0
     let prepCount = 0
     for (const o of doneOrders) {

@@ -2,9 +2,16 @@
 echo "=== seed staff ==="
 node seed.js 2>&1 || echo "seed warning"
 
-echo "=== realtime ==="
-cd mini-services/realtime-sync && bun index.ts &
+export PORT=${PORT:-3000}
+export HOSTNAME=0.0.0.0
+export NODE_PATH=/app/node_modules
 
-sleep 2
-echo "=== next start (PORT=$PORT) ==="
-exec npx next start -H 0.0.0.0 -p ${PORT:-3000}
+if [ -f .next/standalone/custom-server.js ]; then
+  echo "=== start unified Next.js standalone + Socket.io (PORT=$PORT) ==="
+  cd .next/standalone && exec node custom-server.js
+else
+  echo "=== fallback: realtime + next start (PORT=$PORT) ==="
+  cd mini-services/realtime-sync && bun index.ts &
+  sleep 2
+  exec npx next start -H 0.0.0.0 -p ${PORT:-3000}
+fi

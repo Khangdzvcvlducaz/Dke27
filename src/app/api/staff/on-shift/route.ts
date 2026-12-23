@@ -14,9 +14,18 @@ export async function GET() {
   try {
     const staff = await db.staff.findMany({
       orderBy: { name: 'asc' },
-      include: { _count: { select: { subscriptions: true } } },
+      select: {
+        id: true,
+        name: true,
+        view: true,
+        onShift: true,
+        notifyEnabled: true,
+        avatar: true,
+        lastLogin: true,
+        _count: { select: { subscriptions: true } },
+      },
     })
-    const cafe = await db.cafe.findUnique({ where: { id: 'default' } })
+    const cafe = await db.cafe.findUnique({ where: { id: 'default' }, select: { adminName: true } })
     return NextResponse.json({
       staff: staff.map((s) => ({
         id: s.id,

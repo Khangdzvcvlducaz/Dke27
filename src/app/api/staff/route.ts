@@ -33,17 +33,17 @@ export async function POST(req: NextRequest) {
     if (action === 'add') {
       const { name, pin, view } = body
       if (!name) return NextResponse.json({ error: 'Thiếu tên' }, { status: 400 })
-      const cafe = await db.cafe.findUnique({ where: { id: 'default' } })
+      const cafe = await db.cafe.findUnique({ where: { id: 'default' }, select: { adminName: true } })
       if (cafe?.adminName && name.toLowerCase() === cafe.adminName.toLowerCase()) {
         return NextResponse.json({ error: 'Tên trùng với Admin' }, { status: 400 })
       }
-      const allStaff = await db.staff.findMany()
+      const allStaff = await db.staff.findMany({ select: { name: true } })
       const exists = allStaff.find((s) => s.name.toLowerCase() === name.toLowerCase())
       if (exists) return NextResponse.json({ error: 'Đã có nhân viên tên này' }, { status: 400 })
       let pinHash: string | null = null
       if (pin) {
         if (!/^\d{4}$/.test(pin)) return NextResponse.json({ error: 'PIN phải 4 số' }, { status: 400 })
-        pinHash = bcrypt.hashSync(pin, 10)
+        pinHash = await bcrypt.hash(pin, 10)
       }
       const s = await db.staff.create({ data: { name, pinHash, view: view || 'pos' } })
       return NextResponse.json({ ok: true, staff: s })
@@ -54,7 +54,7 @@ export async function POST(req: NextRequest) {
       const data: { pinHash?: string | null; view?: string } = {}
       if (pin) {
         if (!/^\d{4}$/.test(pin)) return NextResponse.json({ error: 'PIN phải 4 số' }, { status: 400 })
-        data.pinHash = bcrypt.hashSync(pin, 10)
+        data.pinHash = await bcrypt.hash(pin, 10)
       }
       if (view) data.view = view
       await db.staff.update({ where: { id }, data })

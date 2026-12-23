@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { db } from '@/lib/db'
+import { db, ensureDbReady } from '@/lib/db'
 import { broadcastOrderUpdate } from '@/lib/socket-server-broadcast'
 
 export const runtime = 'nodejs'
@@ -18,18 +18,22 @@ export const runtime = 'nodejs'
  */
 export async function POST(req: NextRequest) {
   try {
+    await ensureDbReady()
     const body = await req.json()
     const orderId = body?.orderId
     const staffId = body?.staffId
     const staffName = body?.staffName
     if (!orderId) return NextResponse.json({ error: 'Thiếu orderId' }, { status: 400 })
 
-    const order = await db.order.findUnique({ where: { id: orderId }, include: { items: true } })
+    const order = await db.order.findUnique({
+      where: { id: orderId },
+      select: { id: true, status: true, assignedTo: true },
+    })
     if (!order) return NextResponse.json({ error: 'Không thấy đơn' }, { status: 404 })
 
     if (order.status === 'making' || order.status === 'done' || order.status === 'paid') {
-      // Already accepted — idempotent. Return current state.
-      return NextResponse.json({ ok: true, order, alreadyAccepted: true })
+      const current = await db.order.findUnique({ where: { id: orderId }, include: { items: true } })
+      return NextResponse.json({ ok: true, order: current, alreadyAccepted: true })
     }
     if (order.status === 'canceled') {
       return NextResponse.json({ error: 'Đơn đã bị hủy' }, { status: 400 })
@@ -43,7 +47,7 @@ export async function POST(req: NextRequest) {
     })
     if (claim.count === 0) {
       const latest = await db.order.findUnique({ where: { id: orderId }, include: { items: true } })
-      return NextResponse.json({ ok: true, order: latest || order, alreadyAccepted: true })
+      return NextResponse.json({ ok: true, order: latest, alreadyAccepted: true })
     }
 
     const updated = await db.order.findUnique({ where: { id: orderId }, include: { items: true } })

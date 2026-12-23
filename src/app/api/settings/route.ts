@@ -34,16 +34,16 @@ export async function POST(req: NextRequest) {
     if (action === 'setPin') {
       const { pin, oldPin } = body
       if (!/^\d{4}$/.test(pin || '')) return NextResponse.json({ error: 'PIN phải 4 số' }, { status: 400 })
-      const cafe = await db.cafe.findUnique({ where: { id: 'default' } })
+      const cafe = await db.cafe.findUnique({ where: { id: 'default' }, select: { pinHash: true } })
       if (cafe?.pinHash) {
         if (!oldPin) {
           return NextResponse.json({ error: 'Vui lòng nhập mã PIN cũ' }, { status: 400 })
         }
-        if (!bcrypt.compareSync(oldPin, cafe.pinHash)) {
+        if (!(await bcrypt.compare(oldPin, cafe.pinHash))) {
           return NextResponse.json({ error: 'Mã PIN cũ không đúng' }, { status: 401 })
         }
       }
-      const pinHash = bcrypt.hashSync(pin, 10)
+      const pinHash = await bcrypt.hash(pin, 10)
       await db.cafe.upsert({ where: { id: 'default' }, update: { pinHash }, create: { id: 'default', pinHash } })
       return NextResponse.json({ ok: true })
     }

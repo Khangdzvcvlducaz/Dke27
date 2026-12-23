@@ -1,90 +1,100 @@
 import { io as ioc, Socket } from 'socket.io-client'
 
-// Singleton server-side socket client that connects to the realtime-sync
-// mini-service. Lets server API routes broadcast order updates to all
-// browser clients (e.g., when a cashier creates an order via /api/orders,
-// the server broadcasts the new-order event to all kitchen tabs).
-//
-// This is the AUTHORITATIVE source of truth — the client-side broadcast
-// in cart-sheet.tsx is a backup. The server-side broadcast is more
-// reliable because it doesn't depend on the cashier's tab being active.
+// Server-side broadcast helper:
+// 1. Preferred path (unified standalone server via custom-server.js):
+//    Emits directly in-process through globalThis.__dkeIo (<0.1ms, zero loopback,
+//    zero reconnect spam, zero memory leak).
+// 2. Fallback path (dev / separate mini-service when REALTIME_URL is explicitly set
+//    or in non-production): uses a singleton socket.io-client with a capped pending
+//    buffer (max 50 events) and throttled error logs.
+
+interface InProcessIo {
+  to: (room: string) => { emit: (event: string, data: any) => void }
+}
+
+const MAX_PENDING = 50
 let _socket: Socket | null = null
 let _connecting = false
-// Buffer messages emitted before the socket is connected. They get flushed
-// when the connection establishes.
+let _lastErrLogAt = 0
 const _pending: Array<{ event: string; data: any }> = []
 
-function getSocket(): Socket | null {
+function getInProcessIo(): InProcessIo | null {
+  return ((globalThis as unknown as { __dkeIo?: InProcessIo }).__dkeIo) || null
+}
+
+function getFallbackSocket(): Socket | null {
   if (_socket && _socket.connected) return _socket
-  if (_connecting) return null
-  // Mini-service runs on localhost:3030 (configured in Caddyfile as the
-  // XTransformPort target). Server-side we connect directly to that port.
-  // On cloud (Railway/Render/Fly.io), Socket.io is merged into the Next.js
-  // server (same port 3000 via custom-server.js). On sandbox/local, the
-  // mini-service runs on localhost:3030.
-  const host = process.env.RAILWAY_PUBLIC_DOMAIN || ''
-  const url = host
-    ? `https://${host}`
-    : (process.env.REALTIME_URL || 'http://localhost:3030')
+  if (_connecting) return _socket
+
+  // Only open an external loopback client if REALTIME_URL is explicitly provided
+  // or when running in local development alongside mini-services/realtime-sync.
+  const url = process.env.REALTIME_URL || (process.env.NODE_ENV !== 'production' ? 'http://localhost:3030' : '')
+  if (!url) return null
+
+  const path = url.includes(':3030') ? '/' : '/socket.io'
   _connecting = true
   try {
     _socket = ioc(url, {
-      path: '/',
+      path,
       transports: ['websocket'],
       reconnection: true,
       reconnectionAttempts: Infinity,
-      reconnectionDelay: 1000,
+      reconnectionDelay: 2000,
+      reconnectionDelayMax: 15000,
     })
     _socket.on('connect', () => {
       _connecting = false
-      // Flush any pending messages that were emitted before the connection
-      // was established.
       while (_pending.length > 0) {
-        const { event, data } = _pending.shift()!
-        try { _socket?.emit(event, data) } catch (e) {}
+        const item = _pending.shift()!
+        try { _socket?.emit(item.event, item.data) } catch {}
       }
-    })
-    _socket.on('disconnect', () => {
-      // Will auto-reconnect.
     })
     _socket.on('connect_error', (err: any) => {
       _connecting = false
-      // Don't log endpoint/keys — just the error message.
-      console.warn('[socket-server] connect error:', err?.message || 'unknown')
+      const now = Date.now()
+      if (now - _lastErrLogAt > 30000) {
+        _lastErrLogAt = now
+        console.warn('[socket-server] connect error:', err?.message || 'unknown')
+      }
     })
-  } catch (e) {
+  } catch {
     _connecting = false
     return null
   }
   return _socket
 }
 
-export function broadcastOrderUpdate(room: string, order: any): void {
-  const s = getSocket()
-  if (!s) return
-  try {
-    if (s.connected) {
-      s.emit('order:update', { room, order })
-    } else {
-      // Socket not yet connected — buffer for flush on connect.
-      _pending.push({ event: 'order:update', data: { room, order } })
-    }
-  } catch (e) {
-    // ignore
+function enqueuePending(event: string, data: any) {
+  _pending.push({ event, data })
+  if (_pending.length > MAX_PENDING) {
+    _pending.shift()
   }
 }
 
-export function broadcastOrderNew(room: string, order: any): void {
-  const s = getSocket()
+export function broadcastOrderUpdate(room: string, order: any): void {
+  const io = getInProcessIo()
+  if (io) {
+    try { io.to(`cafe:${room}`).emit('order:update', order) } catch {}
+    return
+  }
+  const s = getFallbackSocket()
   if (!s) return
   try {
-    if (s.connected) {
-      s.emit('order:new', { room, order })
-    } else {
-      // Socket not yet connected — buffer for flush on connect.
-      _pending.push({ event: 'order:new', data: { room, order } })
-    }
-  } catch (e) {
-    // ignore
+    if (s.connected) s.emit('order:update', { room, order })
+    else enqueuePending('order:update', { room, order })
+  } catch {}
+}
+
+export function broadcastOrderNew(room: string, order: any): void {
+  const io = getInProcessIo()
+  if (io) {
+    try { io.to(`cafe:${room}`).emit('order:new', order) } catch {}
+    return
   }
+  const s = getFallbackSocket()
+  if (!s) return
+  try {
+    if (s.connected) s.emit('order:new', { room, order })
+    else enqueuePending('order:new', { room, order })
+  } catch {}
 }

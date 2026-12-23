@@ -21,13 +21,17 @@ interface OrderForPush {
 
 // Configure once at module load. If env vars are missing, push is disabled gracefully.
 let configured = false
+let warnedMissingVapid = false
 function ensureConfigured() {
   if (configured) return true
   const publicKey = process.env.VAPID_PUBLIC_KEY
   const privateKey = process.env.VAPID_PRIVATE_KEY
   const subject = process.env.VAPID_SUBJECT || 'mailto:admin@example.com'
   if (!publicKey || !privateKey) {
-    console.warn('[push] VAPID env vars missing — push notifications disabled.')
+    if (!warnedMissingVapid) {
+      warnedMissingVapid = true
+      console.warn('[push] VAPID env vars missing — push notifications disabled.')
+    }
     return false
   }
   webpush.setVapidDetails(subject, publicKey, privateKey)
@@ -56,25 +60,25 @@ export async function sendNewOrderPush(order: OrderForPush): Promise<void> {
   const title = `Đơn mới ${order.code}`
   const body = `${itemsLine}${tableLine}`
 
-  // Find eligible KITCHEN staff (drink-prep role + on shift + opted-in).
-  // These get the Ho Ho Ho sound + "Nhận pha" action.
   const kitchenStaff = await db.staff.findMany({
     where: { view: 'kitchen', onShift: true, notifyEnabled: true },
-    include: { subscriptions: true },
+    select: {
+      id: true,
+      name: true,
+      subscriptions: { select: { id: true, endpoint: true, p256dhKey: true, authKey: true } },
+    },
   })
 
-  // Find eligible PAY staff (on shift + opted-in).
-  // These get the Cha-Ching sound (Shopify-style: new order = potential money).
-  // This ensures pay staff hear Cha-Ching EVEN WHEN THEIR APP TAB IS CLOSED.
   const payStaff = await db.staff.findMany({
     where: { view: 'pay', onShift: true, notifyEnabled: true },
-    include: { subscriptions: true },
+    select: {
+      id: true,
+      name: true,
+      subscriptions: { select: { id: true, endpoint: true, p256dhKey: true, authKey: true } },
+    },
   })
 
   if (kitchenStaff.length === 0 && payStaff.length === 0) {
-    await db.notificationLog.create({
-      data: { orderId: order.id, event: 'failed', reason: 'no-eligible-staff' },
-    })
     return
   }
 
@@ -180,13 +184,14 @@ export async function sendDoneOrderPush(order: OrderForPush): Promise<void> {
 
   const eligible = await db.staff.findMany({
     where: { view: 'pay', onShift: true, notifyEnabled: true },
-    include: { subscriptions: true },
+    select: {
+      id: true,
+      name: true,
+      subscriptions: { select: { id: true, endpoint: true, p256dhKey: true, authKey: true } },
+    },
   })
 
   if (eligible.length === 0) {
-    await db.notificationLog.create({
-      data: { orderId: order.id, event: 'failed', reason: 'no-eligible-pay-staff' },
-    })
     return
   }
 

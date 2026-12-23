@@ -16,10 +16,18 @@ export async function POST(req: NextRequest) {
     if (!closedBy) return NextResponse.json({ error: 'Thiếu tên người đóng ca' }, { status: 400 })
     const day = typeof requestedDay === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(requestedDay) ? requestedDay : dayStr()
 
-    // tính toán
+    // Bound paidOrders query to a ±1/2 day window around requested day
+    const baseDate = new Date(`${day}T00:00:00`)
+    const windowStart = new Date(baseDate.getTime() - 24 * 60 * 60 * 1000)
+    const windowEnd = new Date(baseDate.getTime() + 48 * 60 * 60 * 1000)
     const paidOrders = await db.order.findMany({
-      where: { status: 'paid', paidAt: { not: null } },
-      include: { items: true },
+      where: { status: 'paid', paidAt: { gte: windowStart, lte: windowEnd } },
+      select: {
+        total: true,
+        payMethod: true,
+        paidAt: true,
+        items: { select: { qty: true } },
+      },
     })
     const todaysPaid = paidOrders.filter((o) => o.paidAt && dayStr(new Date(o.paidAt)) === day)
     const revenue = todaysPaid.reduce((s, o) => s + o.total, 0)
